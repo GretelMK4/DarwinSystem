@@ -1,7 +1,6 @@
 """Phase 3 channel: per-sender keys, corroboration, missing-message detection, relays, bounded intel."""
 import pytest
 
-pytest.importorskip("cryptography")
 
 from darwin import comms  # noqa: E402
 
@@ -102,8 +101,9 @@ def test_gaps_and_silence_are_flagged():
     r.tick(60)
     assert kinds(r) == []                                      # inside the grace period
     r.tick(120)
-    assert "gap" in kinds(r) and "silent" in kinds(r)          # h1 #2 lost; h2 silent for 120 s
-    assert "blind" not in kinds(r)
+    assert kinds(r) == ["gap"]                                 # h1 #2 lost; h2 quiet, but not yet for five beats
+    r.tick(170)
+    assert "silent" in kinds(r) and "blind" not in kinds(r)    # h2 silent for 170 s
     r.tick(300)
     assert "blind" in kinds(r)                                 # now every sender is silent
 

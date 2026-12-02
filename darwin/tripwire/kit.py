@@ -28,6 +28,14 @@ Settings live in <kit folder>/config.json:
     alerts.webhook      {"url","style"} or null; style is json, slack or discord
     alerts.cooldown_seconds, alerts.hourly_cap   rate limits (see darwin/alerts.py)
     alerts.heartbeat_hours   send "still watching" this often (0 turns it off)
+    comms               optional: act as Venus on the phase 3 channel (see
+                        darwin/comms_net.py and docs/PHASE3.md). The kit then
+                        listens for "a swarm is sweeping" warnings from Hercules
+                        decoy sites and passes each one on to its peer (Judith's
+                        front door). When two decoy sites agree, it is ARMED for
+                        half an hour: one changed or removed decoy is treated as
+                        an attack, and an opened decoy is a high alert. It also
+                        tells you when the channel is being blocked or lied on.
 """
 import collections
 import json
@@ -35,6 +43,7 @@ import os
 import socket
 import time
 
+from darwin import comms_net
 from darwin.alerts import Alerter, AlertError, sinks_from_config
 from darwin.tripwire import files as decoy_files
 from darwin.tripwire.decoy import Decoy, parse_ignore
@@ -89,6 +98,7 @@ def default_config(name=None, folders=(), bind="127.0.0.1", advertise=None, http
                   "brand": "Harrowgate Records Portal", "ignore": []},
         "alerts": {"console": True, "email": None, "webhook": None,
                    "cooldown_seconds": 600, "hourly_cap": 30, "heartbeat_hours": 24},
+        "comms": None,
     }
 
 
@@ -135,6 +145,11 @@ def load_config(kit_dir) -> dict:
         sinks_from_config(a)
     except (AlertError, KeyError, TypeError) as e:
         raise ConfigError(f"alerts: {e if isinstance(e, AlertError) else 'missing or malformed setting ' + str(e)}")
+    if cfg["comms"]:
+        try:
+            comms_net.check_settings(cfg["comms"])
+        except (KeyError, TypeError, ValueError) as e:
+            raise ConfigError(f"comms: {e}")
     return cfg
 
 
@@ -162,6 +177,11 @@ class Kit:
         d = self.cfg["decoy"]
         self.decoy = Decoy(d["bind"], d["http_port"], d["tcp_ports"], d["brand"],
                            self.registry.by_username, self._decoy_event, d["ignore"])
+        self.node = None
+        if self.cfg["comms"]:
+            self.node = comms_net.ReceiverNode(self.cfg["name"], self.dir, self.cfg["comms"], streams=("warning",),
+                                               on_action=self._comms_action, clock=clock,
+                                               on_flag=lambda f: comms_net.alert_flag(self.alerter, f, self.cfg["name"]))
         self._destroyed = collections.deque()         # times of recent changed/missing events
         self._storm_until = 0.0
         self._beat = self.clock()
@@ -176,12 +196,18 @@ class Kit:
                    "Decoy ports": self._ports_text()}
         if blind and self.cfg["files"]["watch_reads"]:
             details["Cannot see files being opened in"] = blind
+        if self.node:
+            self.node.start()
+            details["Listening for decoy sites on"] = f"{self.node.cfg['listen']['host']}:{self.node.port}"
+            details["Decoy sites approved"] = ", ".join(sorted(self.node.cfg["senders"])) or "none"
         self.alerter.alert("info", "started", f"Tripwire started on {self.cfg['name']}", details,
                            notify=True, force=True)
         return self
 
     def stop(self):
         self.decoy.stop()
+        if self.node:
+            self.node.stop()
         self.alerter.close()
 
     def _ports_text(self):
@@ -210,7 +236,14 @@ class Kit:
         while self._destroyed and now - self._destroyed[0] > f["storm_seconds"]:
             self._destroyed.popleft()
 
-        if destroyed and len(self._destroyed) >= f["storm_count"]:
+        armed = bool(self.node and self.node.in_lockdown())
+        if destroyed and armed and len(self._destroyed) < f["storm_count"]:
+            self.alerter.alert(
+                "critical", "decoy_changed_while_armed",
+                f"A decoy file was changed or removed on {self.cfg['name']} while decoy sites report a sweep",
+                {"Files": [self._describe(e) for e in destroyed]}, ACTIONS["ransomware_pattern"],
+                key="armed|" + destroyed[0]["path"])
+        elif destroyed and len(self._destroyed) >= f["storm_count"]:
             # one message for the burst, repeated at most once per storm window while it goes on
             lines = [self._describe(e) for e in destroyed]
             self.alerter.alert(
@@ -230,7 +263,7 @@ class Kit:
         reads = [e["path"] for e in events if e["event"] == "read"]
         if reads:
             one = len(reads) == 1
-            self.alerter.alert("medium", "decoy_read",
+            self.alerter.alert("high" if armed else "medium", "decoy_read",
                                f"{'A decoy file was' if one else f'{len(reads)} decoy files were'} opened on "
                                f"{self.cfg['name']}", {"Files": reads}, ACTIONS["decoy_read"],
                                key="read|" + (reads[0] if one else os.path.dirname(reads[0])))
@@ -243,6 +276,22 @@ class Kit:
             elif e["event"] == "back":
                 self.alerter.alert("info", "decoy_back", "A decoy file that was missing is present again",
                                    {"File": e["path"]})
+
+    def _comms_action(self, action):
+        what, support = action["action"], ", ".join(action["support"]) or "nobody"
+        if what == "arm":
+            self.alerter.alert(
+                "high", "sweep_reported", f"Two decoy sites report that a swarm is sweeping ({self.cfg['name']})",
+                {"Reported by": support},
+                "This tripwire is on heightened watch for the next half hour: a single changed or removed decoy "
+                "file will be treated as an attack. Nothing on this computer has been touched yet.", key="sweep")
+        elif "withdrawn" in what:
+            self.alerter.alert("medium", "report_withdrawn", f"An earlier sweep report was withdrawn "
+                               f"({self.cfg['name']})", {"What": what},
+                               "It rested on a decoy site that is no longer believed. Heightened watch has ended.",
+                               key="withdrawn")
+        else:
+            self.alerter.alert("info", "comms_note", f"{what} ({self.cfg['name']})", {"Reported by": support})
 
     @staticmethod
     def _describe(e) -> str:

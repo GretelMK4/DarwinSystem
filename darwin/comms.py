@@ -1,9 +1,10 @@
 """
 Protected communication between the plants (roadmap phase 3, prototype).
 
-NOT YET WIRED INTO THE SERVERS. This module is the proposed replacement for
-darwin/intel.py. It exists so the design can be attacked in simulation
-(simulations/models/comms.py) before anything depends on it.
+This module is the message format and the receiver's judgement. It does no
+networking: darwin/comms_net.py carries the messages over HTTP and connects
+Hercules, Judith's front door and the tripwire kit (Venus on computers). The
+demonstration shop still uses the older link in darwin/intel.py.
 
 The design
   One-way channels. A Hercules only sends; Judith and Venus only receive from
@@ -37,8 +38,8 @@ The design
      a sender that told them different things under the same number, and a
      receiver whose own channel is being cut.
 
-  4. Public-key signatures (this is why the module needs the `cryptography`
-     package: Python's standard library cannot do them).
+  4. Public-key signatures (Ed25519, see darwin/ed25519.py: it works with
+     nothing installed and uses the `cryptography` package when present).
 
   5. Hercules reports what attackers choose to show it, so intel is bounded:
      seals earned from intel alone expire; on an address the owner has marked
@@ -51,6 +52,11 @@ Two streams per sender
              Venus runs on people's phones and has no need for visitor data.
   Each stream is numbered separately; heartbeats carry the intel number so
   Judith can tell when intel has gone missing.
+
+Relays over a network are wrapped and signed by the receiver that passes them
+on (wrap_relay / receive_relay), so a receiver knows which peer handed it a
+message. The Hercules signature inside is still checked: a peer can pass on
+only what a Hercules really signed.
 
 What this does not do
   - It does not encrypt. Run it over TLS if the contents matter.
@@ -66,12 +72,14 @@ import collections
 import hashlib
 import json
 
-from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
+from darwin import ed25519
 
 STREAMS = ("warning", "intel")
 KINDS = {"surge": "warning", "heartbeat": "warning", "intel": "intel"}
+MAX_GAP = 50                      # a jump in the numbering larger than this is flagged as a jump, not as
+                                  # that many lost messages
+MAX_TOKENS = 100_000              # fake keys remembered
+MAX_PER_MESSAGE = 500             # identities or fake keys read from one message
 
 
 def _canonical(env) -> bytes:
@@ -83,27 +91,42 @@ def digest(env) -> str:
     return hashlib.sha256(_canonical(env)).hexdigest()
 
 
-class Sender:
-    """One Hercules: its own key, its own message numbers."""
+def wrap_relay(name, secret, env, now) -> dict:
+    """A receiver passing an original message to its peer: {"relay", "ts", "env", "sig"}, signed by the relayer."""
+    body = json.dumps({"relay": name, "ts": float(now), "digest": digest(env)}, sort_keys=True,
+                      separators=(",", ":")).encode()
+    return {"relay": name, "ts": float(now), "env": env, "sig": ed25519.sign(secret, body).hex()}
 
-    def __init__(self, sender_id, private_key=None):
+
+class Sender:
+    """One Hercules: its own key, its own message numbers.
+
+    `secret` is the 32-byte Ed25519 key (a new one is made if omitted). `seq` restores the message
+    numbers after a restart and `on_seq(numbers)` is called whenever they change, so they can be saved:
+    a sender that starts again from 1 would repeat numbers it has already used, which receivers treat
+    as telling two stories."""
+
+    def __init__(self, sender_id, secret=None, seq=None, on_seq=None):
         self.id = sender_id
-        self._key = private_key or Ed25519PrivateKey.generate()
-        self._seq = {s: 0 for s in STREAMS}
+        self._secret = secret or ed25519.generate()
+        self._public = ed25519.public_key(self._secret)
+        self._seq = {s: int((seq or {}).get(s, 0)) for s in STREAMS}
+        self._on_seq = on_seq
 
     @property
     def public_key(self) -> str:
-        raw = self._key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
-        return raw.hex()
+        return self._public.hex()
 
     def _message(self, kind, payload, now, seq=None):
         stream = KINDS[kind]
         if seq is None:
             self._seq[stream] += 1
             seq = self._seq[stream]
+            if self._on_seq:
+                self._on_seq(dict(self._seq))
         env = {"v": 1, "sender": self.id, "stream": stream, "seq": seq, "ts": float(now),
                "kind": kind, "payload": payload}
-        env["sig"] = self._key.sign(_canonical(env)).hex()
+        env["sig"] = ed25519.sign(self._secret, _canonical(env)).hex()
         return env
 
     def surge(self, now, targets=()):
@@ -120,7 +143,7 @@ class Policy:
     def __init__(self, **over):
         self.max_age = 120.0              # seconds a message stays acceptable
         self.heartbeat_every = 30.0
-        self.silence_after = 100.0        # no direct heartbeat for this long = flag
+        self.silence_after = 160.0        # no direct heartbeat for this long (five missed beats) = flag
         self.gap_grace = 45.0             # how long a missing number may stay missing before a flag
         self.corroboration_window = 600.0 # reports this close together support each other
         self.seal_quorum = 2              # different witnesses needed to seal one visitor
@@ -147,13 +170,19 @@ class Receiver:
       lockdown_until
     """
 
-    def __init__(self, name, approved, streams=STREAMS, policy=None, is_shared=None):
+    def __init__(self, name, approved, streams=STREAMS, policy=None, is_shared=None, peers=None,
+                 on_action=None, on_flag=None):
+        """`approved`: {sender name: public key hex}. `peers`: {peer name: public key hex} of the receivers
+        allowed to relay to this one. `on_action(action)` and `on_flag(flag)` are called for each new one."""
         self.name = name
         self.policy = policy or Policy()
         self.streams = tuple(streams)
-        self._keys = {sid: Ed25519PublicKey.from_public_bytes(bytes.fromhex(pk)) for sid, pk in approved.items()}
+        self._keys = {sid: self._public(pk) for sid, pk in approved.items()}
+        self._peers = {pid: self._public(pk) for pid, pk in (peers or {}).items()}
+        self._on_action, self._on_flag = on_action, on_flag
         self._is_shared = is_shared or (lambda address: False)
-        self._seen = {}                                   # (sender, stream, seq) -> digest
+        self._local_addr = {}                             # address -> when this receiver itself saw it misbehave
+        self._seen = {}                                   # (sender, stream, seq) -> (digest, message time, signature)
         self._high = collections.defaultdict(int)         # (sender, stream) -> highest number seen
         self._missing = {}                                # (sender, stream, seq) -> time first noticed missing
         self._last_direct = {}                            # sender -> time of last direct message
@@ -173,6 +202,16 @@ class Receiver:
         self.rejected = collections.Counter()
         self.started = None
 
+    @staticmethod
+    def _public(hex_key) -> bytes:
+        try:
+            raw = bytes.fromhex(hex_key)
+        except (TypeError, ValueError):
+            raw = b""
+        if len(raw) != 32:
+            raise ValueError("a public key is 64 hexadecimal characters")
+        return raw
+
     # ---------- bookkeeping ----------
 
     def _flag(self, now, kind, subject, detail, once=True):
@@ -180,9 +219,13 @@ class Receiver:
             return
         self._flagged.add((kind, subject))
         self.flags.append({"t": now, "flag": kind, "subject": subject, "detail": detail})
+        if self._on_flag:
+            self._on_flag(self.flags[-1])
 
     def _act(self, now, action, subject, support):
         self.actions.append({"t": now, "action": action, "subject": subject, "support": sorted(support)})
+        if self._on_action:
+            self._on_action(self.actions[-1])
 
     def _reject(self, reason):
         self.rejected[reason] += 1
@@ -197,7 +240,8 @@ class Receiver:
         try:
             sender, stream, seq, ts, kind = env["sender"], env["stream"], env["seq"], float(env["ts"]), env["kind"]
             payload, sig = env["payload"], bytes.fromhex(env["sig"])
-            if not (isinstance(seq, int) and seq > 0 and isinstance(payload, dict) and env["v"] == 1):
+            if not (isinstance(seq, int) and not isinstance(seq, bool) and seq > 0 and isinstance(payload, dict)
+                    and isinstance(sender, str) and isinstance(kind, str) and env["v"] == 1):
                 raise ValueError
         except (KeyError, TypeError, ValueError):
             return self._reject("malformed")
@@ -206,15 +250,13 @@ class Receiver:
             return self._reject("sender not approved")
         if KINDS.get(kind) != stream or stream not in self.streams:
             return self._reject("wrong stream")
-        try:
-            key.verify(sig, _canonical(env))
-        except InvalidSignature:
-            return self._reject("bad signature")
         if abs(now - ts) > self.policy.max_age:
             return self._reject("stale")
-
         d = digest(env)
-        known = self._seen.get((sender, stream, seq))
+        known, _, known_sig = self._seen.get((sender, stream, seq), (None, 0, None))
+        if not (known == d and known_sig == sig) and not ed25519.verify(key, _canonical(env), sig):
+            return self._reject("bad signature")      # (an exact repeat, signature included, was checked before)
+
         if known is not None:
             if known != d:                 # same sender, same number, different content: it told two stories
                 self._distrusted.add(sender)
@@ -225,7 +267,7 @@ class Receiver:
                 self._relay_only.pop((sender, stream, seq), None)
                 self._last_direct[sender] = now
             return "duplicate"
-        self._seen[(sender, stream, seq)] = d
+        self._seen[(sender, stream, seq)] = (d, ts, sig)
         self._track_numbers(sender, stream, seq, now, relayed_by)
         if relayed_by is None:
             self._last_direct[sender] = now
@@ -240,9 +282,14 @@ class Receiver:
         if kind == "heartbeat":
             claimed = payload.get("intel_seq", 0)
             if "intel" in self.streams and isinstance(claimed, int):
-                for n in range(self._high[(sender, "intel")] + 1, min(claimed, self._high[(sender, "intel")] + 1000) + 1):
-                    self._missing.setdefault((sender, "intel", n), now)
-                self._high[(sender, "intel")] = max(self._high[(sender, "intel")], claimed)
+                high = self._high[(sender, "intel")]
+                if claimed - high > MAX_GAP:
+                    self._flag(now, "jump", f"{sender} intel", f"intel numbering from {sender} jumped from "
+                               f"#{high} to #{claimed}")
+                else:
+                    for n in range(high + 1, claimed + 1):
+                        self._missing.setdefault((sender, "intel", n), now)
+                self._high[(sender, "intel")] = max(high, claimed)
         elif kind == "surge":
             self._surge[sender] = now
             self._decide_surge(now)
@@ -255,8 +302,14 @@ class Receiver:
         if relayed_by is not None:
             self._relay_only[(sender, stream, seq)] = (now, relayed_by)   # flagged in tick() if no direct copy follows
         high = self._high[(sender, stream)]
-        for n in range(high + 1, seq):
-            self._missing.setdefault((sender, stream, n), now)
+        if seq - high - 1 > MAX_GAP:
+            # a restart that lost its numbers, or someone else using the key: say so once, and do not
+            # report every skipped number as a lost message (that would bury people in flags)
+            self._flag(now, "jump", f"{sender} {stream}", f"{stream} numbering from {sender} jumped from "
+                       f"#{high} to #{seq}")
+        else:
+            for n in range(high + 1, seq):
+                self._missing.setdefault((sender, stream, n), now)
         self._high[(sender, stream)] = max(high, seq)
 
     def _take_intel(self, sender, payload, now):
@@ -264,11 +317,12 @@ class Receiver:
         named = self._named[sender]
         while named and now - named[0] > 3600.0:
             named.popleft()
-        for tok in payload.get("tokens", []):
-            if isinstance(tok, str) and len(tok) <= 128:
+        tokens, identities = payload.get("tokens", []), payload.get("identities", [])
+        for tok in (tokens if isinstance(tokens, list) else [])[:MAX_PER_MESSAGE]:
+            if isinstance(tok, str) and 0 < len(tok) <= 128 and len(self.tokens) < MAX_TOKENS:
                 self.tokens.add(tok)
-        for ident in payload.get("identities", []):
-            if not isinstance(ident, str) or len(ident) > 400:
+        for ident in (identities if isinstance(identities, list) else [])[:MAX_PER_MESSAGE]:
+            if not isinstance(ident, str) or not 0 < len(ident) <= 400:
                 continue
             if len(named) >= p.sender_identity_cap:
                 self._flag(now, "over_cap", sender,
@@ -276,7 +330,31 @@ class Receiver:
                 break
             named.append(now)
             self._ident[ident][sender] = now
+            seen_here = self._local_addr.get(ident.split("|", 1)[0])
+            if seen_here is not None and now - seen_here <= p.corroboration_window:
+                self._ident[ident]["local:" + self.name] = seen_here
             self._decide_identity(ident, now)
+
+    def receive_relay(self, wrapper, now):
+        """Take a message that a peer passed on (see wrap_relay). The peer must be approved and its
+        signature good; then the original message inside is judged exactly as if it had come directly,
+        except that it is marked as relayed."""
+        try:
+            name, ts, env, sig = wrapper["relay"], float(wrapper["ts"]), wrapper["env"], bytes.fromhex(wrapper["sig"])
+            if not isinstance(env, dict) or not isinstance(name, str):
+                raise ValueError
+            body = json.dumps({"relay": name, "ts": ts, "digest": digest(env)}, sort_keys=True,
+                              separators=(",", ":")).encode()
+        except (KeyError, TypeError, ValueError):
+            return self._reject("malformed relay")
+        key = self._peers.get(name)
+        if key is None:
+            return self._reject("relay not approved")
+        if abs(now - ts) > self.policy.max_age:
+            return self._reject("stale relay")
+        if not ed25519.verify(key, body, sig):
+            return self._reject("bad relay signature")
+        return self.receive(env, now, relayed_by=name)
 
     def local_evidence(self, identity, now):
         """
@@ -286,6 +364,14 @@ class Receiver:
         """
         self._ident[identity]["local:" + self.name] = now
         self._decide_identity(identity, now)
+
+    def local_evidence_address(self, address, now):
+        """The same, when the receiver only knows the ADDRESS that misbehaved (the Spider's ledger is per
+        address). It counts for every visitor identity on that address that a Hercules has reported or
+        reports within the corroboration window."""
+        self._local_addr[address] = now
+        for ident in [i for i in self._ident if i.split("|", 1)[0] == address]:
+            self.local_evidence(ident, now)
 
     # ---------- deciding ----------
 
@@ -337,11 +423,16 @@ class Receiver:
         if self.started is None:
             self.started = now
         p = self.policy
+        lost = collections.defaultdict(list)
         for (sender, stream, seq), since in list(self._missing.items()):
             if now - since > p.gap_grace:
                 del self._missing[(sender, stream, seq)]
-                self._flag(now, "gap", f"{sender} {stream} #{seq}",
-                           f"{stream} #{seq} from {sender} never arrived", once=True)
+                lost[(sender, stream)].append(seq)
+        for (sender, stream), numbers in lost.items():        # one flag per sender and stream per pass
+            numbers.sort()
+            which = f"#{numbers[0]}" if len(numbers) == 1 else f"{len(numbers)} messages (#{numbers[0]} to #{numbers[-1]})"
+            self._flag(now, "gap", f"{sender} {stream} #{numbers[0]}",
+                       f"{stream} {which} from {sender} never arrived", once=True)
         for (sender, stream, seq), (since, via) in list(self._relay_only.items()):
             if now - since > p.gap_grace:
                 del self._relay_only[(sender, stream, seq)]
@@ -355,6 +446,18 @@ class Receiver:
                 self._flag(now, "silent", sender, f"nothing direct from {sender} for {now - last:.0f} s")
         if self._keys and len(self._silent) == len(self._keys):
             self._flag(now, "blind", self.name, "every approved sender is silent: assume the channel is cut")
+        elif ("blind", self.name) in self._flagged:
+            self._flagged.discard(("blind", self.name))
+        # forget what can no longer matter, so a long-running receiver does not grow without limit
+        for key in [k for k, (_, ts, _s) in self._seen.items() if now - ts > 2 * p.max_age]:
+            del self._seen[key]
+        keep = max(p.corroboration_window, p.seal_ttl)
+        for ident in [i for i, reports in self._ident.items() if all(now - t > keep for t in reports.values())]:
+            del self._ident[ident]
+            self.watch.discard(ident)
+            self.sealed.pop(ident, None)
+        for address in [a for a, t in self._local_addr.items() if now - t > p.corroboration_window]:
+            del self._local_addr[address]
 
     def is_sealed(self, identity, now) -> bool:
         return self.sealed.get(identity, 0) > now

@@ -325,7 +325,8 @@ none of it could be re-run for this release:
 ## Phase 3: attacking the communication between the plants (simulation)
 
 `python -m simulations.models.comms`. Full results and the design are in
-[PHASE3.md](PHASE3.md). The prototype channel is not wired into the servers yet.
+[PHASE3.md](PHASE3.md). Since 1 December 2026 the channel connects Hercules, Judith's
+front door and the tripwire kit; see section 4b.
 
 - **One stolen key** did the most damage it could against the released v0.1 channel: a
   false lockdown and 500 innocent shoppers sealed permanently. Against the prototype,
@@ -415,10 +416,10 @@ What they left open:
 - Bait routes answer more slowly per byte than real pages.
 - The red-team target still signs intel with one shared key.
 
-**Phase 3 prototype (open pull request 3).** `darwin/comms.py`: one key pair per
-Hercules, receivers that hold only public keys, heartbeats, relays between Judith and
-Venus, and seals that need two witnesses. Not connected to the servers. Its results
-are in that pull request.
+**Phase 3 channel.** `darwin/comms.py`: one key pair per Hercules, receivers that hold
+only public keys, heartbeats, relays between Judith and Venus, and seals that need two
+witnesses. Its model results are in the phase 3 section above and in
+[PHASE3.md](PHASE3.md); it was connected to the plants on 1 December (below).
 
 **Tripwire kit (1 December 2026).** `darwin/tripwire/` and `darwin/alerts.py`: decoy
 files, a decoy sign-in server and alerts by email or webhook, for one computer or file
@@ -471,8 +472,35 @@ shop. It says nothing about real traffic, real proxies in front of it, or load. 
 front door stops nothing: every copier received every page it asked for. The
 site-wide rule for many-address swarms could not fire in a two-minute trial.
 
-139 automated tests (86 at the last nightly lab, 26 for the tripwire kit, 27 for the
-front door).
+**Phase 3 channel connected (1 December 2026).** `darwin/comms_net.py` carries the
+channel over HTTP; `darwin/ed25519.py` makes the signatures with nothing installed;
+`darwin/hercules/run.py` runs a decoy farm on its own. Judith's front door and the
+tripwire kit (as Venus) are receivers that pass each other what they receive. Command:
+`python -m simulations.comms.live` (three Hercules processes, the front door and the
+kit over real HTTP on one machine; timings shortened to a heartbeat a second).
+
+| Step | Result |
+|---|---|
+| Quiet stretch | no flags, no alerts |
+| Outsider with no key (nonsense, forgery, alteration, replay, forged relay) | all ignored; every reply identical and empty |
+| One stolen key: forged sweep warning, 500 innocents named | no sweep alert; 0 of 500 treated as reported; people told of the jump in numbering and the over-naming |
+| Lone bot on one farm, then on the real site, then in Judith's bait | no alert on one farm's word; alert once Judith saw it herself |
+| Real sweep of two farms by 30 bots | both receivers alerted within a second; bot recognised on arrival; armed kit raised a critical alert for one deleted decoy |
+| Path from one farm to Judith cut | warnings kept arriving through the kit; people told after 2.5 s and 4.5 s |
+| Stolen key tells the two receivers different things | both caught it at once and stopped believing the sender |
+| A farm's process killed | both receivers alerted after five missed heartbeats |
+
+8 of 8 as expected, with the `cryptography` back end and with the built-in one. The
+first run found a fault: a stolen key using far-ahead message numbers made the receiver
+report every skipped number, which used up the hourly alert allowance and silenced the
+alerts that mattered. Fixed (one "numbers jumped" flag; lost messages reported once
+per sender).
+
+How much weight this carries: the mechanism works between real processes. It has not
+crossed a real network, the attackers are ours, two stolen keys still win, and the
+signature code has had no outside review.
+
+175 automated tests.
 
 ## 5. Known weaknesses
 

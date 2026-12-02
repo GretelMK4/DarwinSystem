@@ -64,7 +64,8 @@ Be clear about this before you rely on anything here.
 | Signed intel (`darwin/intel.py`) | Working: HMAC-SHA256 envelopes with replay protection; optional per-plant keys, messages addressed to one receiver, reports that expire and can need two plants to agree, fake keys a receiver can check |
 | **Tripwire kit** (`darwin/tripwire/`, `darwin/alerts.py`) | Working, installable: decoy files, a decoy sign-in server, alerts by email or webhook. Tested on Linux in a simulated trial only. [Guide](docs/TRIPWIRE.md) |
 | **Judith's front door** (`darwin/judith/frontdoor.py`) | Working: a pass-through proxy for an existing website with bait paths, the Spider in alert-only mode, alerts and a daily summary. Tested against a simulated site only. [Guide](docs/FRONTDOOR.md) |
-| Protected communication, phase 3 (`darwin/comms.py`) | Prototype in an open pull request, not connected to the servers |
+| **Protected communication, phase 3** (`darwin/comms.py`, `darwin/comms_net.py`, `darwin/ed25519.py`) | Working between processes on one machine: a key pair per Hercules, heartbeats, two-witness rule, signed relays between Judith's front door and the tripwire kit. Never run across a real network. [Design and results](docs/PHASE3.md) |
+| Hercules runner (`darwin/hercules/run.py`) | Working: runs a decoy farm on its own and reports to its receivers over the phase 3 channel |
 | Crawler verification (`darwin/crawlers.py`) | Working, but tested only with fake DNS, never against live search-engine traffic |
 | **Venus** (`darwin/venus/`) | **Model only.** Two probability simulations of a phone. No app or on-device code exists |
 | Long-tail coverage detector, visible decoy products, behavioural linking, tail cap | **Model only** (`simulations/attackers/patient_swarm.py`). Not implemented in the shop |
@@ -110,7 +111,7 @@ SWARM=v4b python -m simulations.ecosystem.full eco_v3
 Tests:
 
 ```
-python -m pip install pytest cryptography
+python -m pip install pytest
 python -m pytest -q
 ```
 
@@ -123,11 +124,12 @@ a time.
 ```
 darwin/
   judith/      pitcher.py, shop.py, spider.py, frontdoor.py, dashboard.html
-  hercules/    honeyfarm.py
+  hercules/    honeyfarm.py, run.py
   venus/       flytrap_model.py, decoy_apps_model.py   (models only)
   tripwire/    files.py, decoy.py, kit.py   (the installable kit)
   alerts.py    email, webhook and log alerts for people
-  intel.py     signed messages between the plants
+  comms.py, comms_net.py, ed25519.py   the phase 3 channel between the plants
+  intel.py     the older signed link, still used by the demonstration shop
   crawlers.py  verified search-crawler protection
 simulations/
   attackers/   crawler.py, swarm.py, ant_scouts.py, patient_swarm.py
@@ -137,6 +139,7 @@ simulations/
   redteam/     target.py, score.py
   tripwire/    trial.py
   frontdoor/   trial.py
+  comms/       live.py   (the phase 3 channel between real processes)
 tests/         unit and server tests
 docs/          FINDINGS.md, TRIPWIRE.md, FRONTDOOR.md, RESPONSIBLE_USE.md, writeup.html, redteam/ (raw red-team results)
 ```
@@ -239,7 +242,7 @@ the design sessions; its raw files are not in this repository yet.
 |---|---|
 | **1. The three plants** | **Released.** Judith and Hercules as working local prototypes, Venus as a model. |
 | **2. The Spider** | **Released, first version.** Built, on by default, and it caught three patient AI agents in a live test. |
-| **3. Protected communication** | **In progress.** Signing, per-plant keys and two-plant agreement are in. A fuller prototype (per-plant public keys, heartbeats, cross-checking) is in an open pull request and not yet connected to the servers. |
+| **3. Protected communication** | **Connected, not yet proven.** Hercules, Judith's front door and the tripwire kit talk over the new channel and passed a live trial between processes on one machine. Not yet run across a real network. |
 | **4. Venus** | **Started on computers, not on phones.** The tripwire kit is the first working piece. No phone app exists. |
 
 **Phase 1: the three plants.** Design complete and in this release.
@@ -256,10 +259,13 @@ What phase 2 still owes before it can be called finished:
 - a test against an intruder who tampers with Darwin from the inside
 
 **Phase 3: protected communication.** Messages between the plants that cannot be forged,
-replayed, read or silenced. Done: per-plant keys, messages tied to one receiver, and
-reports that need two plants to agree. Still owed: key rotation, encrypted transport,
-receivers that notice when a plant goes silent, and a Spider that cannot be switched
-off by whoever it is watching.
+replayed, read or silenced. Done: a key pair per Hercules, so receivers hold nothing
+that can forge; a two-witness rule; heartbeats and numbering, so blocking and silence
+are noticed; Judith's front door and the tripwire kit passing each other what they
+receive and catching a sender that tells them different things. Still owed: a run
+across a real network, key rotation, encrypted transport, two stolen keys (which still
+win), the demonstration shop moved onto the new channel, and a Spider that cannot be
+switched off by whoever it is watching. See [docs/PHASE3.md](docs/PHASE3.md).
 
 **Phase 4: Venus.** Trigger hairs on people's own devices. The tripwire kit covers
 computers and file servers. Still owed: a phone app, and phones that pass warnings to
@@ -269,12 +275,12 @@ each other and act as independent witnesses for Judith.
 real (a machine and a small site we own, on the open internet) for a few weeks, so
 that their limits are set from real traffic and not from simulations.
 
-**Phase 4: Venus.** Today Venus is a model. Phase 4 is a first Venus on a real phone
-(decoy files, a hidden decoy app, decoy aging), and then a network of them: phones that
-pass signed Hercules warnings to each other and to Judith, so a warning cannot be
-blocked, and that report what their own decoys caught, so Judith has witnesses that do
-not depend on any Hercules. The open problems are fake phones flooding the network,
-keeping phone reports anonymous, and how phones reach each other at all.
+The phone side of phase 4 is a first Venus on a real phone (decoy files, a hidden decoy
+app, decoy aging), and then a network of them: phones that pass signed Hercules
+warnings to each other and to Judith, so a warning cannot be blocked, and that report
+what their own decoys caught, so Judith has witnesses that do not depend on any
+Hercules. The open problems are what a phone's operating system allows, fake phones
+flooding the network, keeping phone reports anonymous, and how phones reach each other.
 
 Also needed before anyone should depend on this: independent red teams, a few weeks of
 Judith and Hercules on an isolated server to see what real bots do.

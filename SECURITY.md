@@ -26,6 +26,10 @@ Reports we especially want:
 - a way to use a Darwin server to attack a third party, or to reach anything on the
   host beyond the fake content it is meant to serve
 - an injection or memory-exhaustion problem in the servers
+- in the phase 3 channel (`darwin/comms.py`, `darwin/comms_net.py`, `darwin/ed25519.py`):
+  a forged or altered message being accepted, a receiver learning to forge, a way to
+  block or silence the channel without a flag, a way to bury real alerts under flags,
+  or any fault in the signature code
 - in the front door: a way to make it change, drop or misroute a real visitor's request
   or the site's answer, to make it reach anything other than the configured site, to
   make it believe a forged visitor address, or to exhaust it with little effort

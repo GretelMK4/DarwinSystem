@@ -21,7 +21,6 @@ import json
 import random
 import sys
 
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from darwin import comms, intel
 from simulations import common
@@ -220,7 +219,7 @@ def forged_without_a_key(world):
             for _ in range(20):
                 world.deliver(intel.sign({"identities": INNOCENTS[:100], "surge": True}, fake_key, now=t), t)
         else:
-            fake = comms.Sender("hercules-2", Ed25519PrivateKey.generate())
+            fake = comms.Sender("hercules-2")
             stranger = comms.Sender("hercules-9")
             for s in (fake, stranger):
                 for _ in range(10):
@@ -297,7 +296,7 @@ def lying_relay(world):
         for env in out:
             if env["kind"] == "heartbeat":                       # turn a heartbeat into a surge report
                 lies.append(dict(env, kind="surge", payload={"targets": ["bank"]}))
-        forger = comms.Sender("hercules-4", Ed25519PrivateKey.generate())
+        forger = comms.Sender("hercules-4")
         lies.append(forger.surge(now))                            # invent a message from Hercules 4
         if now > 3600:
             lies.extend(captured)                                 # replay an hour-old genuine surge
@@ -394,7 +393,7 @@ SCENARIOS = [
      [(V01, {}), (Phase3, {}), (Phase3, {"shared_rule": False})]),
     ("10. Recorded messages replayed two hours later", replay_later, [(V01, {}), (Phase3, {})]),
     ("11. One message in ten lost, real sweep", lossy_network,
-     [(V01, {}), (Phase3, {}), (Phase3, {"silence_after": 160.0})]),
+     [(V01, {}), (Phase3, {}), (Phase3, {"silence_after": 100.0})]),
 ]
 
 

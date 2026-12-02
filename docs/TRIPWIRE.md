@@ -192,5 +192,11 @@ What to take from this:
 The decoy files are Venus's trigger hairs, built for computers and file servers
 instead of phones. The decoy server is a one-machine Hercules: nothing legitimate ever
 arrives. The alerts module (`darwin/alerts.py`) is shared, and is meant to carry the
-Spider's flags to a person next. The kit does not yet exchange signed intel with the
-other plants.
+Spider's flags to a person too.
+
+The kit can also take Venus's seat on the protected channel between the plants (the
+`comms` block in `config.json`; see [PHASE3.md](PHASE3.md)). It then hears "a swarm is
+sweeping" warnings from Hercules decoy farms, passes them on to Judith's front door,
+and when two farms agree it is armed for half an hour: a single changed or removed
+decoy file is treated as an attack. That link has only been tested between processes
+on one machine.

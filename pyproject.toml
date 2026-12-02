@@ -6,11 +6,11 @@ readme = "README.md"
 license = { text = "Apache-2.0" }
 requires-python = ">=3.10"
 authors = [{ name = "GretelMK4" }]
-dependencies = []          # standard library only; see the "phase3" extra
+dependencies = []          # standard library only; see the "fast" extra
 
 [project.optional-dependencies]
 dev = ["pytest", "pyflakes", "cryptography"]
-phase3 = ["cryptography"]   # darwin/comms.py: Ed25519 signatures
+fast = ["cryptography"]     # optional: faster, timing-hardened signatures for the phase 3 channel
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
