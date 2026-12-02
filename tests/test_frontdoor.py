@@ -1,0 +1,424 @@
+"""Judith's front door: a transparent proxy with bait, the Spider and alerts."""
+import gzip
+import http.client
+import http.server
+import json
+import threading
+
+import pytest
+
+from darwin import alerts
+from darwin.judith import frontdoor
+from darwin.judith import pitcher as ts
+
+BINARY = bytes(range(256)) * 1200                     # 307,200 bytes, every byte value
+
+
+class Site(http.server.BaseHTTPRequestHandler):
+    """A small real site to stand in front of."""
+    protocol_version = "HTTP/1.1"
+    seen = []
+
+    def log_message(self, *a):
+        pass
+
+    def _send(self, code, body, ctype="text/html; charset=utf-8", extra=()):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        for k, v in extra:
+            self.send_header(k, v)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def do_GET(self):
+        Site.seen.append((self.command, self.path, dict(self.headers)))
+        path = self.path.split("?")[0]
+        if path.startswith("/page/") or path == "/":
+            self._send(200, f"<html><body>page {self.path}</body></html>".encode())
+        elif path == "/bin":
+            self._send(200, BINARY, "application/octet-stream")
+        elif path == "/gzip":
+            self._send(200, gzip.compress(b"<html>squeezed</html>" * 50), extra=[("Content-Encoding", "gzip")])
+        elif path == "/cookies":
+            self._send(200, b"<html>c</html>", extra=[("Set-Cookie", "a=1; Path=/"), ("Set-Cookie", "b=2; HttpOnly")])
+        elif path == "/redirect":
+            self._send(302, b"", extra=[("Location", "/page/1")])
+        elif path == "/chunked":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            for part in (b"first,", b"second,", b"third"):
+                self.wfile.write(b"%x\r\n%s\r\n" % (len(part), part))
+            self.wfile.write(b"0\r\n\r\n")
+        elif path == "/internal/":
+            self._send(200, b"<html>a real internal page</html>")
+        else:
+            self._send(404, b"<html>real 404</html>")
+
+    do_HEAD = do_GET
+
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        Site.seen.append((self.command, self.path, dict(self.headers)))
+        self._send(200, json.dumps({"got": len(body), "sum": sum(body) % 65521,
+                                    "host": self.headers.get("Host"), "xff": self.headers.get("X-Forwarded-For"),
+                                    "ctype": self.headers.get("Content-Type")}).encode(), "application/json")
+
+
+class Catch:
+    name = "catch"
+
+    def __init__(self):
+        self.got = []
+
+    def deliver(self, alert):
+        self.got.append(alert)
+
+    def kinds(self):
+        return [a["kind"] for a in self.got if a["kind"] != "started"]
+
+
+class Clock:
+    def __init__(self):
+        self.t = 1_800_000_000.0
+
+    def __call__(self):
+        return self.t
+
+
+@pytest.fixture
+def site():
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Site)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    Site.seen = []
+    yield server.server_address[1]
+    server.shutdown()
+    server.server_close()
+
+
+def open_door(site_port, tmp_path=None, **over):
+    cfg = frontdoor.default_config(f"http://127.0.0.1:{site_port}", "test-site", port=0)
+    for k, v in over.items():
+        cfg[k] = {**cfg[k], **v} if isinstance(cfg.get(k), dict) else v
+    cfg["alerts"]["console"] = False
+    catch, clock = Catch(), Clock()
+    alerter = alerts.Alerter("test-site", [catch], background=False, clock=clock)
+    door = frontdoor.FrontDoor(cfg, str(tmp_path) if tmp_path else None, alerter, clock=clock)
+    door.start(spider_thread=False)
+    return door, catch, clock
+
+
+def fetch(port, path, method="GET", body=None, headers=None, source=None):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10,
+                                      source_address=(source, 0) if source else None)
+    try:
+        conn.request(method, path, body=body, headers=headers or {})
+        r = conn.getresponse()
+        return r.status, r.getheaders(), r.read()
+    finally:
+        conn.close()
+
+
+# ---------- it must be invisible to real visitors ----------
+
+@pytest.mark.parametrize("path", ["/", "/page/7?x=1&y=2", "/bin", "/gzip", "/cookies", "/redirect", "/missing",
+                                  "/chunked"])
+def test_answers_are_the_real_sites_answers(site, path):
+    door, _, _ = open_door(site)
+    try:
+        for method in ("GET", "HEAD"):
+            direct, via = fetch(site, path, method), fetch(door.port, path, method)
+            assert via[0] == direct[0] and via[2] == direct[2]
+            skip = {"date", "transfer-encoding", "connection"}
+            assert sorted((k, v) for k, v in via[1] if k.lower() not in skip) == \
+                sorted((k, v) for k, v in direct[1] if k.lower() not in skip)
+    finally:
+        door.stop()
+
+
+def test_post_bodies_and_headers_arrive_intact(site):
+    door, _, _ = open_door(site)
+    try:
+        _, _, body = fetch(door.port, "/form", "POST", BINARY, {"Content-Type": "application/x-test",
+                                                                "Host": "www.school.example"})
+        got = json.loads(body)
+        assert got == {"got": len(BINARY), "sum": sum(BINARY) % 65521, "host": "www.school.example",
+                       "xff": "127.0.0.1", "ctype": "application/x-test"}
+    finally:
+        door.stop()
+
+
+def test_many_requests_on_one_connection(site):
+    door, _, _ = open_door(site)
+    conn = http.client.HTTPConnection("127.0.0.1", door.port, timeout=10)
+    try:
+        for path in ["/page/1", "/chunked", "/bin", "/missing", "/page/2"] * 3:
+            conn.request("GET", path)
+            r = conn.getresponse()
+            assert r.read() == fetch(site, path)[2]
+    finally:
+        conn.close()
+        door.stop()
+
+
+def test_real_site_down_is_a_502_and_an_alert(site):
+    door, catch, _ = open_door(site)
+    try:
+        door.upstream.port = 1                               # nothing listens there
+        status, _, _ = fetch(door.port, "/page/1")
+        assert status == 502 and catch.kinds() == ["upstream_down"]
+    finally:
+        door.stop()
+
+
+def test_refuses_what_it_cannot_pass_on_safely(site):
+    door, _, _ = open_door(site)
+    try:
+        assert fetch(door.port, "http://elsewhere.example/")[0] == 400         # not an open proxy
+        assert fetch(door.port, "/form", "POST", headers={"Transfer-Encoding": "chunked"})[0] == 411
+        conn = http.client.HTTPConnection("127.0.0.1", door.port, timeout=10)
+        conn.putrequest("POST", "/form")
+        conn.putheader("Content-Length", "3")
+        conn.putheader("Content-Length", "5")
+        conn.endheaders()
+        assert conn.getresponse().status == 400
+        conn.close()
+        assert all(path != "http://elsewhere.example/" for _, path, _ in Site.seen)
+    finally:
+        door.stop()
+
+
+# ---------- who the visitor is ----------
+
+def test_forwarded_for_is_believed_only_from_a_trusted_proxy(site):
+    door, _, _ = open_door(site)
+    try:
+        fetch(door.port, "/page/1", headers={"X-Forwarded-For": "203.0.113.9"})
+        assert Site.seen[-1][2]["X-Forwarded-For"] == "127.0.0.1"             # the claim is dropped
+        assert "127.0.0.1" in door._pages_by and "203.0.113.9" not in door._pages_by
+    finally:
+        door.stop()
+    door, _, _ = open_door(site, trusted_proxies=["127.0.0.0/8"])
+    try:
+        fetch(door.port, "/page/1", headers={"X-Forwarded-For": "198.51.100.4, 203.0.113.9, 127.0.0.2"})
+        assert Site.seen[-1][2]["X-Forwarded-For"] == "198.51.100.4, 203.0.113.9, 127.0.0.2, 127.0.0.1"
+        assert list(door._pages_by) == ["203.0.113.9"]       # right-most address that is not ours
+    finally:
+        door.stop()
+
+
+# ---------- bait ----------
+
+def test_bait_is_judiths_and_never_reaches_the_real_site(site, tmp_path):
+    door, catch, _ = open_door(site, tmp_path)
+    try:
+        status, headers, body = fetch(door.port, "/backup/")
+        assert status == 200 and b"Index of /backup/" in body
+        assert dict(headers)["Server"].startswith("BaseHTTP")               # same Server header as the real site
+        assert fetch(door.port, "/.env")[2].startswith(b"APP_ENV=production")
+        assert not any(p.startswith(("/backup", "/.env")) for m, p, _ in Site.seen if m != "GET" or
+                       "darwin-frontdoor-check" not in _.get("User-Agent", ""))
+        assert catch.kinds() == []                                           # a single touch is only counted
+        assert door.counts["bait requests"] == 2
+    finally:
+        door.stop()
+
+
+def test_a_bait_path_the_real_site_uses_is_left_alone(site):
+    door, catch, _ = open_door(site)
+    try:
+        assert "/internal/" not in door.bait_paths and "/backup/" in door.bait_paths
+        assert fetch(door.port, "/internal/")[2] == b"<html>a real internal page</html>"
+        assert "/internal/" in " ".join(catch.got[0]["details"]["Bait paths NOT used (the real site answers them)"])
+    finally:
+        door.stop()
+
+
+def test_bait_differs_between_installations(site, tmp_path):
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    bodies = []
+    for folder in ("a", "b", "a"):
+        door, _, _ = open_door(site, tmp_path / folder)
+        try:
+            bodies.append(fetch(door.port, "/.env")[2])
+        finally:
+            door.stop()
+    assert bodies[0] != bodies[1] and bodies[0] == bodies[2]                # secret per folder, stable across restarts
+    assert (tmp_path / "a" / "bait_secret").stat().st_mode & 0o077 == 0
+
+
+def test_exploring_the_bait_and_using_its_keys_ring_the_bell(site):
+    door, catch, _ = open_door(site)
+    try:
+        fetch(door.port, "/backup/prod_vault_old/secrets_7.json")
+        assert catch.kinds() == ["bait_explored"] and catch.got[-1]["severity"] == "medium"
+        env = fetch(door.port, "/.env")[2].decode()
+        key = env.split("STRIPE_KEY=")[1].split()[0]
+        status, _, body = fetch(door.port, "/page/3", headers={"Authorization": f"Bearer {key}"})
+        assert status == 200 and b"page /page/3" in body                    # the real page is still served
+        assert catch.kinds() == ["bait_explored", "fake_key_used"] and catch.got[-1]["severity"] == "high"
+        assert catch.got[-1]["details"]["Key was planted in"] == "/.env"
+        fetch(door.port, "/page/3", headers={"Authorization": "Bearer an-ordinary-customer-key"})
+        assert catch.kinds().count("fake_key_used") == 1
+    finally:
+        door.stop()
+
+
+def test_fake_api_is_off_unless_asked_for(site):
+    door, _, _ = open_door(site)
+    try:
+        assert fetch(door.port, "/api/v1/")[2] == b"<html>real 404</html>"
+    finally:
+        door.stop()
+    door, catch, _ = open_door(site, bait={"api": "/api/v1/"})
+    try:
+        key = fetch(door.port, "/.env")[2].decode().split("DB_PASSWORD=")[1].split()[0]
+        status, _, body = fetch(door.port, "/api/v1/auth/verify", headers={"X-Api-Key": key})
+        assert status == 200 and json.loads(body)["valid"] is True
+        assert "fake_key_used" in catch.kinds()
+    finally:
+        door.stop()
+
+
+# ---------- the Spider ----------
+
+def test_page_numbers():
+    k = frontdoor.page_key
+    assert k("/news/42") - k("/news/41") == 1 and k("/list?page=4") - k("/list?page=3") == 1
+    assert k("/news/42") != k("/events/42") and k("/about") != k("/contact")
+    assert k("/news/42?utm_source=mail&fbclid=x") == k("/news/42")
+
+
+def test_a_copier_is_flagged_and_a_person_is_not(site):
+    door, catch, clock = open_door(site, spider={"breadth": 50, "run_n": 20})
+    try:
+        for n in (3, 17, 3, 41, 8):                                          # a person, wandering
+            fetch(door.port, f"/page/{n}", source="127.0.3.1")
+            clock.t += 20
+        for n in range(1, 61):                                               # a copier, in order
+            fetch(door.port, f"/page/{n}", source="127.0.3.2")
+            clock.t += 0.5
+        fetch(door.port, "/bin", source="127.0.3.1")                         # not a page
+        door.spider.inspect(now=clock.t)
+        flagged = {(a["details"]["Subject"], a["details"]["Rule"]) for a in catch.got if a["kind"].startswith("spider_")}
+        assert {("127.0.3.2", "breadth"), ("127.0.3.2", "enumeration")} <= flagged
+        assert {subject for subject, _ in flagged} == {"127.0.3.2"}
+        assert all("Nothing was blocked" in a["action"] for a in catch.got if a["kind"].startswith("spider_"))
+        assert fetch(door.port, "/page/61", source="127.0.3.2")[2] == b"<html><body>page /page/61</body></html>"
+    finally:
+        door.stop()
+
+
+def test_verified_crawlers_and_ignored_addresses_are_not_recorded(site):
+    cfg = frontdoor.default_config(f"http://127.0.0.1:{site}", port=0)
+    cfg["spider"] = {"breadth": 10, "ignore": ["127.0.5.0/24"]}
+    cfg["alerts"]["console"] = False
+    catch = Catch()
+    verifier = frontdoor.crawlers.CrawlerVerifier(reverse_dns=lambda ip: "crawl-1.googlebot.com",
+                                                  forward_dns=lambda host: {"127.0.4.1"})
+    door = frontdoor.FrontDoor(cfg, None, alerts.Alerter("s", [catch], background=False), crawler_check=verifier)
+    door.start(spider_thread=False)
+    try:
+        for n in range(1, 40):
+            fetch(door.port, f"/page/{n * 7}", source="127.0.4.1", headers={"User-Agent": "Googlebot/2.1"})
+            fetch(door.port, f"/page/{n * 7}", source="127.0.5.9")
+            fetch(door.port, f"/page/{n * 7}", source="127.0.4.2", headers={"User-Agent": "Googlebot/2.1"})  # a fake
+        door.spider.inspect()
+        assert {a["details"]["Subject"] for a in catch.got if a["kind"].startswith("spider_")} == {"127.0.4.2"}
+    finally:
+        door.stop()
+
+
+def test_a_listed_shared_address_rings_only_for_one_browser_doing_a_copiers_work(site):
+    door, catch, clock = open_door(site, spider={"breadth": 30, "crowd_nets": "127.0.8.0/24", "shared_uas": 3})
+    try:
+        for n in range(1, 91):                                               # 9 browsers, 10 pages each
+            fetch(door.port, f"/page/{n * 13}", source="127.0.8.1", headers={"User-Agent": f"browser-{n % 9}"})
+            clock.t += 7 + n % 5
+        door.spider.inspect(now=clock.t)
+        assert [k for k in catch.kinds() if k.startswith("spider_")] == []
+        for n in range(1, 41):                                               # one browser takes 40 more
+            fetch(door.port, f"/page/{5000 + n * 13}", source="127.0.8.1", headers={"User-Agent": "browser-3"})
+            clock.t += 7 + n % 5
+        door.spider.inspect(now=clock.t)
+        ringing = [a["details"]["Subject"] for a in catch.got if a["kind"].startswith("spider_")]
+        assert ringing == ["127.0.8.1|browser-3"]
+    finally:
+        door.stop()
+
+
+# ---------- summary, settings, command line ----------
+
+def test_summary_reports_the_busiest_addresses(site):
+    door, catch, clock = open_door(site)
+    try:
+        for n in range(12):
+            fetch(door.port, f"/page/{n}", source="127.0.6.1")
+        fetch(door.port, "/page/1", source="127.0.6.2")
+        fetch(door.port, "/backup/")
+        door.tick()
+        assert catch.kinds() == []
+        clock.t += 24 * 3600 + 1
+        door.tick()
+        s = catch.got[-1]
+        assert s["kind"] == "summary" and s["details"]["Page views"] == 13 and s["details"]["Visitor addresses"] == 2
+        assert s["details"]["Requests to bait paths"] == "1 from 1 addresses"
+        assert next(v for k, v in s["details"].items() if k.startswith("Busiest"))[0] == "127.0.6.1: 12"
+        assert door.counts["pages"] == 0                                     # a new period starts
+    finally:
+        door.stop()
+
+
+def test_settings_are_checked(tmp_path):
+    bad = [{"upstream": "ftp://x"}, {"upstream": "http://site.example/path"}, {"bait": {"paths": ["backup"]}},
+           {"trusted_proxies": ["nonsense"]}, {"spider": {"breadth": "many"}},
+           {"alerts": {"webhook": {"url": "http://far.example/hook"}}}]
+    for over in bad:
+        with pytest.raises(frontdoor.ConfigError):
+            frontdoor.check_config(over)
+    with pytest.raises(frontdoor.ConfigError):
+        frontdoor.load_config(str(tmp_path))
+
+
+def test_will_not_start_if_the_real_site_is_unreachable():
+    cfg = frontdoor.default_config("http://127.0.0.1:1", port=0)
+    cfg["alerts"]["console"] = False
+    door = frontdoor.FrontDoor(cfg, None, alerts.Alerter("s", [], background=False))
+    with pytest.raises(frontdoor.ConfigError, match="cannot reach"):
+        door.start(spider_thread=False)
+
+
+def test_command_line(site, tmp_path, capsys):
+    folder = str(tmp_path / "door")
+    frontdoor.main(["init", folder, "--upstream", f"http://127.0.0.1:{site}", "--port", "0", "--name", "cli-site"])
+    frontdoor.main(["check", folder])
+    out = capsys.readouterr().out
+    assert "answered 200 for /" in out and "WILL NOT BE USED" in out and out.count("ok: the real site") == 3
+    frontdoor.main(["run", folder, "--seconds", "1.5"])
+    assert "Front door started for cli-site" in capsys.readouterr().err
+    with pytest.raises(SystemExit):
+        frontdoor.main(["init", folder, "--upstream", "http://127.0.0.1:1"])
+
+
+def teardown_module():
+    ts.SEED_SECRET = ""
+    with ts.LOCK:
+        ts.HONEYTOKENS.clear()
+
+
+def test_the_demo_shop_can_send_spider_flags_to_people(monkeypatch):
+    from darwin.judith import shop
+    catch = Catch()
+    monkeypatch.setattr(shop, "ALERTER", alerts.Alerter("shop", [catch], background=False))
+    monkeypatch.setattr(shop, "SPIDER_MODE", "seal")
+    monkeypatch.setattr(shop, "SPIDER_SEALED", {})
+    monkeypatch.setattr(shop, "SPIDER_FLAGS", [])
+    shop.spider_flag({"t": 1_800_000_000.0, "subject": "10.9.9.9", "rule": "breadth", "seal": ["10.9.9.9"],
+                      "evidence": "151 different products viewed (approved: up to 150)"})
+    assert catch.kinds() == ["spider_breadth"] and catch.got[0]["severity"] == "high"
+    assert "shadow site" in catch.got[0]["action"] and "10.9.9.9" in shop.SPIDER_SEALED

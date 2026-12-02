@@ -398,3 +398,33 @@ class Spider:
 
     def stop(self):
         self._stop.set()
+
+
+# ---------- telling a person ----------
+
+FLAG_TEXT = {
+    "breadth": ("high", "One address is reading far more of the site than a visitor does"),
+    "crowd_breadth": ("high", "One shared address is reading far more of the site than a crowd does"),
+    "enumeration": ("high", "One address is walking through the pages number by number"),
+    "metronome": ("high", "One address is requesting pages on a timer"),
+    "many_identities": ("medium", "One address is presenting many different browsers"),
+    "fleet_tail": ("medium", "Many new addresses are each opening a few rarely-read pages"),
+    "component_changed": ("critical", "One of Darwin's own files was changed while it was running"),
+}
+
+
+def alert_flag(alerter, flag, site, response):
+    """Send one Spider flag to people through darwin.alerts. `response` says in plain words what the site
+    did about it (for example "Nothing was blocked: the Spider is in alert-only mode.")."""
+    severity, what = FLAG_TEXT.get(flag["rule"], ("medium", "The Spider raised a flag"))
+    if flag["rule"] == "component_changed":
+        action = ("Someone or something changed this file on the server. If you did not just update Darwin, "
+                  "treat the server as tampered with: compare the file with a known good copy and find out "
+                  "who has access.")
+    else:
+        action = (f"{response} Look the address up. If it is a partner, your own office or a tool you run, "
+                  "add it to the ignore or shared list so it stops ringing. If you do not know it, it is "
+                  "probably an automated copier; you can block it at your firewall or host.")
+    return alerter.alert(severity, "spider_" + flag["rule"], f"{what} ({site})",
+                         {"Subject": flag["subject"], "Rule": flag["rule"], "Evidence": flag["evidence"]},
+                         action, key=f"spider|{flag['rule']}|{flag['subject']}")

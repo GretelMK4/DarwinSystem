@@ -76,6 +76,10 @@ The Spider (SPIDER=seal|alert|off, default seal)
     your own traffic, or use alert, where many real users sit behind one
     address.
 
+Alerts for people (ALERTS=<file>)
+    A JSON file holding an alerts block ({"email": {...}, "webhook": {...}};
+    see darwin/alerts.py). Every Spider flag is then also sent to a person.
+
 Verified search crawlers (VERIFY_CRAWLERS=on, the default) always get the real
 site and are never sealed, counted or challenged. See darwin/crawlers.py.
 
@@ -103,7 +107,7 @@ import time
 from http.server import ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
-from darwin import crawlers, intel
+from darwin import alerts, crawlers, intel
 from darwin.httpbase import QuietHandler
 from darwin.judith import pitcher as ts
 from darwin.judith import spider as spider_mod
@@ -188,6 +192,8 @@ FAKE_SEEN = {}                                        # address -> {product: kee
 FAKE_SEEN_FOR = float(os.environ.get("FAKE_SEEN_FOR", "21600"))   # after a Spider seal ends
 SPIDER_SEALED = {}                                    # address or address|UA -> sealed until (seal mode)
 SPIDER_FLAGS = []                                     # what it has raised, for the stats port
+ALERTS_FILE = os.environ.get("ALERTS") or None        # JSON file with an alerts block (see darwin/alerts.py):
+ALERTER = None                                        # Spider flags are then also sent to people
 RELEASES = MODE in ("single", "multi") or LOCKDOWN_MODE
 
 LOCK = threading.Lock()
@@ -832,6 +838,11 @@ def spider_flag(flag):
             until = flag["t"] + SPIDER.policy.seal_ttl if SPIDER is not None else float("inf")
             for who in flag.get("seal", [subject]):
                 SPIDER_SEALED[who] = max(SPIDER_SEALED.get(who, 0.0), until)
+    if ALERTER is not None:
+        did = ("Judith is silently showing this visitor the shadow site." if SPIDER_MODE == "seal"
+               and flag.get("seal", [subject]) and flag["rule"] != "fleet_tail"
+               else "Nothing was blocked: this flag is for people only.")
+        spider_mod.alert_flag(ALERTER, flag, f"shop on {HOST}:{PORT}", did)
 
 
 def spider_sealed(address, client, now):
@@ -878,7 +889,14 @@ def make_verifier(environ, quorum, me=None):
 
 
 def main():
-    global INTEL_VERIFIER
+    global INTEL_VERIFIER, ALERTER
+    if ALERTS_FILE:
+        try:
+            with open(ALERTS_FILE, encoding="utf-8") as f:
+                ALERTER = alerts.from_config(json.load(f), f"shop on {HOST}:{PORT}",
+                                             log_path=results_path("alerts.jsonl"))
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            sys.exit(f"ALERTS={ALERTS_FILE}: {e}")
     if INTEL_ON:
         try:
             INTEL_VERIFIER = make_verifier(os.environ, INTEL_QUORUM, INTEL_ME)

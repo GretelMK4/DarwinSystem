@@ -26,6 +26,9 @@ Reports we especially want:
 - a way to use a Darwin server to attack a third party, or to reach anything on the
   host beyond the fake content it is meant to serve
 - an injection or memory-exhaustion problem in the servers
+- in the front door: a way to make it change, drop or misroute a real visitor's request
+  or the site's answer, to make it reach anything other than the configured site, to
+  make it believe a forged visitor address, or to exhaust it with little effort
 - in the tripwire kit: a way to make it overwrite or delete a file that is not one of
   its decoys, to make it record a password typed into the decoy page, to inject content
   into an alert, or to silence it without administrator rights on the machine

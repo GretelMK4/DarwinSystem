@@ -204,6 +204,12 @@ def sinks_from_config(cfg: dict, environ=os.environ) -> list:
     return sinks
 
 
+def from_config(cfg: dict, host, log_path=None, contact="", **kw):
+    """An Alerter from an `alerts` settings block (console, email, webhook, cooldown_seconds, hourly_cap)."""
+    return Alerter(host, sinks_from_config(cfg), log_path=log_path, cooldown=cfg.get("cooldown_seconds", 600),
+                   hourly_cap=cfg.get("hourly_cap", 30), contact=contact, **kw)
+
+
 # ---------- the alerter ----------
 
 class Alerter:
