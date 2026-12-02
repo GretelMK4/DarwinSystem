@@ -56,7 +56,12 @@ Optional alarm signals
                         whose browser has JavaScript turned off.
     INTEL=on        accept signed intel from Hercules (identities seen there,
                     fake keys it issued, surge reports) on the admin port.
-                    Requires DARWIN_INTEL_KEY; see darwin/intel.py.
+                    Requires DARWIN_INTEL_KEY (one shared key) or, better,
+                    DARWIN_INTEL_KEYS (one key per plant); see darwin/intel.py.
+                    INTEL_QUORUM=2 seals an identity only once two different
+                    plants reported it (refused without per-plant keys).
+                    INTEL_TTL (default 86400 s): reports expire. INTEL_ME:
+                    refuse messages addressed to another receiver.
 
 The Spider (SPIDER=seal|alert|off, default seal)
     Judith's internal watcher for patient attackers; see spider.py. It keeps a
@@ -70,6 +75,10 @@ The Spider (SPIDER=seal|alert|off, default seal)
     People who share one address share one ledger, so set the thresholds from
     your own traffic, or use alert, where many real users sit behind one
     address.
+
+Alerts for people (ALERTS=<file>)
+    A JSON file holding an alerts block ({"email": {...}, "webhook": {...}};
+    see darwin/alerts.py). Every Spider flag is then also sent to a person.
 
 Verified search crawlers (VERIFY_CRAWLERS=on, the default) always get the real
 site and are never sealed, counted or challenged. See darwin/crawlers.py.
@@ -88,6 +97,7 @@ Run:  python -m darwin.judith.shop
 """
 import collections
 import hashlib
+import hmac
 import json
 import os
 import random
@@ -97,7 +107,7 @@ import time
 from http.server import ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
-from darwin import crawlers, intel
+from darwin import alerts, crawlers, intel
 from darwin.httpbase import QuietHandler
 from darwin.judith import pitcher as ts
 from darwin.judith import spider as spider_mod
@@ -111,6 +121,12 @@ CATALOG = int(os.environ.get("CATALOG", "3000"))
 PER_PAGE = 10
 PAGES = (CATALOG + PER_PAGE - 1) // PER_PAGE
 DRIP = float(os.environ.get("DRIP", "0.01"))
+# Sealing must not change timing. The drip used to triple at the moment of the seal, and a sealed visitor got a
+# slow maze instead of the fast 404 on unknown paths, so timing one page before and after showed exactly which
+# request sealed it (lab 2026-11-27, latency tell, analyst A6). With DRIP_EVEN=on (default) the drip depends
+# only on the path's depth, and unknown paths are a plain 404 for everyone. (The drip itself still makes bait
+# routes slower than the real site; matching the real site's timing is a recommendation.)
+DRIP_EVEN = os.environ.get("DRIP_EVEN", "on") == "on"
 SEAL_DEPTH, GOLD_DEPTH, SCOUT_EVERY, RELEASE_AFTER = 2, 3, 4, 8.0
 ALARM_K = int(os.environ.get("ALARM_K", "3"))
 ALARM_WINDOW = float(os.environ.get("ALARM_WINDOW", "6"))
@@ -155,15 +171,29 @@ else:
 LOCKDOWN_MODE = MODE.startswith("lockdown")
 SHIELD = MODE == "lockdown"
 INTEL_ON = os.environ.get("INTEL", "off") == "on"     # accept signed intel from Hercules
-INTEL_IDS, INTEL_TOKENS = set(), set()
-INTEL_MAX = 200_000                                   # most identities / keys remembered
+INTEL_QUORUM = int(os.environ.get("INTEL_QUORUM", "2" if os.environ.get(intel.ENV_KEYS) else "1"))
+                                                           # different plants that must report an identity
+                                                           # (2 by default with per-plant keys)
+INTEL_TTL = float(os.environ.get("INTEL_TTL", "86400"))    # seconds a report stays valid
+INTEL_ME = os.environ.get("INTEL_ME") or None              # this receiver's name; set it to refuse
+                                                           # messages addressed to another receiver
+INTEL_MAX = 200_000                                   # most identities / keys remembered per sender
+INTEL_IDS = intel.IntelStore(quorum=INTEL_QUORUM, ttl=INTEL_TTL, per_sender=INTEL_MAX)
+INTEL_TOKEN_CHECK = os.environ.get("INTEL_TOKEN_CHECK", "on") == "on"   # with per-plant keys, accept only
+                                                                         # checkable fake keys (intel.token_ok)
+INTEL_TOKENS = intel.IntelStore(quorum=1, ttl=INTEL_TTL, per_sender=INTEL_MAX)   # a fake key is ours: one
+                                                                                 # plant seeing it used is proof
 INTEL_VERIFIER = None                                 # set in main() when INTEL=on
 INTEL_REJECTED = collections.Counter()
 CRAWLERS = crawlers.CrawlerVerifier()
 SPIDER_MODE = os.environ.get("SPIDER", "seal")        # seal (default) | alert | off
 SPIDER = None                                         # the Spider object, created in main()
-SPIDER_SEALED = set()                                 # addresses the Spider flagged (seal mode)
+FAKE_SEEN = {}                                        # address -> {product: keep it fake until}
+FAKE_SEEN_FOR = float(os.environ.get("FAKE_SEEN_FOR", "21600"))   # after a Spider seal ends
+SPIDER_SEALED = {}                                    # address or address|UA -> sealed until (seal mode)
 SPIDER_FLAGS = []                                     # what it has raised, for the stats port
+ALERTS_FILE = os.environ.get("ALERTS") or None        # JSON file with an alerts block (see darwin/alerts.py):
+ALERTER = None                                        # Spider flags are then also sent to people
 RELEASES = MODE in ("single", "multi") or LOCKDOWN_MODE
 
 LOCK = threading.Lock()
@@ -189,8 +219,53 @@ ADJ = ["Classic", "Pro", "Ultra", "Compact", "Heavy-Duty", "Eco", "Deluxe", "Min
 NOUN = ["Widget", "Sprocket", "Gizmo", "Bracket", "Valve", "Coupler", "Flange", "Gear", "Hinge", "Spindle"]
 
 
+def _load_shadow_secret(environ=os.environ):
+    """The secret that makes the shadow site's fakes unpredictable. Without it, anyone with the public
+    code could recompute the fake page for every product and tell a sealed visit from a real one
+    (Nov 25 finding 20261125-2). DARWIN_SHADOW_SECRET sets it; otherwise one is made once and kept in
+    results/shadow_secret, so the fakes stay the same across restarts (a sealed visitor that comes back
+    after a restart must not see a different fake)."""
+    value = environ.get("DARWIN_SHADOW_SECRET") or None    # empty = unset, as before
+    if value is not None:
+        if len(value.encode()) < 32:
+            raise SystemExit("DARWIN_SHADOW_SECRET must be at least 32 bytes (a short one can be brute-forced "
+                             "from one known fake)")
+        return value.encode()
+    path = environ.get("DARWIN_SHADOW_SECRET_FILE") or results_path("shadow_secret")
+    secret = os.urandom(32).hex().encode()
+    tmp = f"{path}.{os.getpid()}.tmp"
+    try:
+        # write a temp file, then link it into place: the link fails if the file exists, so workers starting
+        # together agree on one secret, and a crash never leaves an empty secret file behind
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(secret)
+        try:
+            os.link(tmp, path)
+            return secret
+        except FileExistsError:
+            pass
+        finally:
+            os.unlink(tmp)
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(fd, "rb") as f:
+            got = f.read().strip()
+    except OSError as e:                           # unreadable: fail closed rather than change the fakes
+        raise SystemExit(f"cannot read or create the shadow secret file {path}: {e}")
+    if len(got) < 32:
+        raise SystemExit(f"shadow secret file {path} is shorter than 32 bytes; fix or remove it")
+    return got
+
+
+SHADOW_SECRET = _load_shadow_secret()
+
+
 def item_page(n, fake=False):
-    r = random.Random(("FAKE" if fake else "REAL") + str(n))
+    if fake:
+        seed = hmac.new(SHADOW_SECRET, f"FAKE{n}".encode(), hashlib.sha256).hexdigest()
+    else:
+        seed = "REAL" + str(n)                      # stands in for the real catalog database
+    r = random.Random(seed)
     name = f"{r.choice(ADJ)} {r.choice(NOUN)} {r.randint(100, 999)}"
     price = f"{r.uniform(4, 400):.2f}"
     sku = "".join(r.choice("ABCDEFGHJKLMNPQRSTUVWXYZ23456789") for _ in range(8))
@@ -222,11 +297,34 @@ def listing(page, honeylinks=None):
     head = ""
     if honeylinks:
         # one hidden product per page; a stylesheet hides it, so people never see it
-        pos = random.Random(f"honey{page}").randrange(len(lis) + 1)
-        lis.insert(pos, f'<li class="x9"><a href="/shop/item/{CATALOG + page}">Item {CATALOG + page}</a></li>')
+        r = random.Random(hmac.new(SHADOW_SECRET, f"honeypos{page}".encode(), hashlib.sha256).hexdigest())
+        pos, hid = r.randrange(len(lis) + 1), honey_item(page)
+        lis.insert(pos, f'<li class="x9"><a href="/shop/item/{hid}">Item {hid}</a></li>')
         head = '<head><link rel="stylesheet" href="/static/site.css"></head>'
     nav = " ".join(f'<a href="/shop/?page={p}">{p}</a>' for p in range(1, PAGES + 1))
     return f"<html>{head}<body><h1>Catalog page {page}</h1><ul>{''.join(lis)}</ul><nav>{nav}</nav></body></html>"
+
+
+def _honey_table():
+    """Hidden-link product numbers, one per listing page, drawn with the shadow secret from a range ten times
+    the catalog (Nov 25 finding 20261125-11: they used to be CATALOG + page, so anyone with the code knew
+    them). Still above the real numbers: a site whose real product numbers are sparse hides them better."""
+    by_page, used = {}, set()
+    for page in range(1, PAGES + 1):
+        h = int(hmac.new(SHADOW_SECRET, f"honey{page}".encode(), hashlib.sha256).hexdigest(), 16)
+        n = CATALOG + 1 + h % (CATALOG * 9)
+        while n in used:
+            n = CATALOG + 1 + (n - CATALOG) % (CATALOG * 9)
+        used.add(n)
+        by_page[page] = n
+    return by_page, {n: p for p, n in by_page.items()}
+
+
+HONEY_BY_PAGE, HONEY_PAGE_OF = _honey_table()
+
+
+def honey_item(page):
+    return HONEY_BY_PAGE[page]
 
 
 def honey_id(path):
@@ -236,7 +334,7 @@ def honey_id(path):
         n = int(path.rsplit("/", 1)[-1])
     except ValueError:
         return None
-    return n if CATALOG < n <= CATALOG + PAGES else None
+    return n if n in HONEY_PAGE_OF else None
 
 
 def pitcher_of(path):
@@ -390,8 +488,10 @@ class Handler(QuietHandler):
             self.serve_crawler(path, query)
             return
         is_human = ua.startswith("Mozilla")               # measurement only
+        fleet_guard = False
         if SPIDER is not None and path.startswith("/shop/item/") and item_id(path):
-            SPIDER.observe(self.client_address[0], ua, item_id(path), t0)
+            fleet_guard = SPIDER_MODE == "seal" and SPIDER.guarded(self.client_address[0], item_id(path), t0)
+            SPIDER.observe(self.client_address[0], ua, item_id(path), t0, shadowed=fleet_guard)
         pit = pitcher_of(path)
         is_catalog = path.startswith("/shop/")
         honey = honey_id(path)
@@ -402,10 +502,16 @@ class Handler(QuietHandler):
             if c is None:
                 c = CLIENTS[client] = new_client(self.client_address[0], ua, t0)
             c["requests"] += 1
+            if c["sealed_at"] and c["trigger"] == "spider" and not spider_sealed(self.client_address[0], client, t0):
+                c["sealed_at"] = c["trigger"] = None          # the Spider seal ran out (analyst A1, 2026-11-27);
+                event("UNSEALED", client, "Spider seal expired")   # checked first so this request's own
+                                                                   # evidence below can seal it again (B5)
             if honey is not None:                                     # no human ever asks for this
                 note_trigger("honeylink", t0, client)
                 if not c["sealed_at"]:
                     seal(c, client, "honeylink", t0)
+                elif c["trigger"] == "spider":
+                    c["trigger"] = "honeylink"                        # stronger evidence: no longer expires
             if SURGE and is_catalog and not c.get("cat_first"):
                 c["cat_first"] = t0
                 NEW_CAT.append(t0)
@@ -414,9 +520,12 @@ class Handler(QuietHandler):
                 if len(NEW_CAT) >= SURGE_N and t0 - SURGE_STATE["last"] > 1:
                     SURGE_STATE["last"] = t0
                     note_trigger("surge", t0, client)
-            if self.client_address[0] in SPIDER_SEALED and not c["sealed_at"]:
+            if not c["sealed_at"] and spider_sealed(self.client_address[0], client, t0):
                 note_trigger("spider", t0, client)                    # flagged by the internal watcher
                 seal(c, client, "spider", t0)
+            if INTEL_ON and c["trigger"] == "spider" and (client in INTEL_IDS
+                                                          or ts.key_from(self.headers) in INTEL_TOKENS):
+                c["trigger"] = "intel"                                # stronger evidence: no longer expires
             if INTEL_ON and not c["sealed_at"]:
                 if client in INTEL_IDS:                               # seen stuck on Hercules (address + User-Agent)
                     note_trigger("intel_hercules", t0, client)
@@ -444,6 +553,8 @@ class Handler(QuietHandler):
                     trig = True
                 if trig:
                     note_trigger(pit, t0, client)
+                    if c["trigger"] == "spider":
+                        c["trigger"] = pit                            # stronger evidence: no longer expires
                     locked = STATE["lockdown_at"] is not None
                     if not c["sealed_at"] and (not c["released"] or (LOCKDOWN_MODE and locked)):
                         seal(c, client, pit, t0)
@@ -521,7 +632,7 @@ class Handler(QuietHandler):
             st, ct, body, kind = 200, "application/json", ts.gold_file(path), "gold"
         elif pit:
             kind = "pitcher"
-            drip = DRIP * (3 if sealed else 1 + depth / 2)
+            drip = DRIP * (1 + min(depth, 4) / 2) if DRIP_EVEN else DRIP * (3 if sealed else 1 + depth / 2)
             if path == "/.env":
                 st, ct, body = 200, "text/plain", ts.dotenv()
             elif pit == "api":
@@ -537,10 +648,20 @@ class Handler(QuietHandler):
             st, ct, body = static_page(path, query)
         elif path.startswith("/shop/item/") and item_id(path):
             n = item_id(path)
-            if sealed:
+            seen_fake = FAKE_SEEN.get(self.client_address[0], {}).get(n, 0.0) > t0
+            if sealed or fleet_guard or seen_fake:
+                # a product once served fake to this visitor stays fake for it, even after its seal ran out,
+                # so the same visitor never sees the fake and the real page of one product (analyst A7)
                 with LOCK:
                     real_ok = SHIELD and n in SHIELD_SET
-                if real_ok:
+                if seen_fake:
+                    body, kind = item_page(n, fake=True), "shadow_fake"
+                elif fleet_guard and not sealed:
+                    SPIDER.note_shadow(n, t0)
+                    body, kind = item_page(n, fake=True), "fleet_shadow"
+                    with LOCK:
+                        FAKE_ITEMS.add(n)
+                elif real_ok:
                     body, kind = item_page(n), "shadow_real"
                 else:
                     body, kind = item_page(n, fake=True), "shadow_fake"
@@ -556,11 +677,18 @@ class Handler(QuietHandler):
                         c["prob_items"] += 1
                     if not is_human:
                         STOLEN.add(n)
+            if kind == "shadow_fake" and c["trigger"] == "spider":
+                # keep this product fake for this ADDRESS (any browser) until the seal's end plus FAKE_SEEN_FOR,
+                # so a visitor neither sees both answers for one product right at expiry nor can switch
+                # User-Agent to compare (analyst A7, review B4); after that it gets the real page again
+                with LOCK:
+                    ends = max(SPIDER_SEALED.get(self.client_address[0], 0.0), SPIDER_SEALED.get(client, 0.0), t0)
+                    FAKE_SEEN.setdefault(self.client_address[0], {})[n] = ends + FAKE_SEEN_FOR
             st, ct = 200, "text/html"
-        elif sealed:
+        elif sealed and not DRIP_EVEN:
             kind, drip = "pitcher", DRIP * 3
             st, ct, body = 200, "text/html", ts.maze_listing(path if path.endswith("/") else path + "/")
-        else:
+        else:                                       # sealed or not, an unknown path is the same fast 404 (A6)
             st, ct, body = 404, "text/html", "<html><body>Not Found</body></html>"
 
         data = body.encode()
@@ -578,7 +706,7 @@ class Handler(QuietHandler):
             if is_human:
                 HUMAN["requests"] += 1
                 HUMAN["latency_ms_total"] += dt * 1000
-                HUMAN["fake_pages"] += kind == "shadow_fake"
+                HUMAN["fake_pages"] += kind in ("shadow_fake", "fleet_shadow")
                 HUMAN["blocked"] += kind == "blocked"
                 HUMAN["busy"] += kind == "busy"
                 HUMAN["challenges"] += kind == "challenge"
@@ -667,16 +795,21 @@ class Admin(QuietHandler):
         if not 0 < n <= intel.MAX_MESSAGE_BYTES:
             return 413, "bad length"
         try:
-            d = INTEL_VERIFIER.verify(json.loads(self.rfile.read(n)))
+            env = json.loads(self.rfile.read(n))
+            d = INTEL_VERIFIER.verify(env)
         except ValueError as e:                                        # bad JSON or intel.IntelError
             return 403, str(e) if isinstance(e, intel.IntelError) else "malformed envelope"
+        sender = env["sender"]                                         # verified: bound to its key
         ids = [x[:MAX_UA + 64] for x in d.get("identities", []) if isinstance(x, str)]
         toks = [x for x in d.get("tokens", []) if isinstance(x, str) and len(x) <= 128]
+        key = INTEL_VERIFIER.keys.get(sender)
+        if key is not None and INTEL_TOKEN_CHECK:
+            # per-plant keys: only fake keys this plant provably minted (20261125E-11), so a compromised
+            # plant cannot get a real customer's API key sealed
+            toks = [x for x in toks if intel.token_ok(key, x)]
         with LOCK:
-            if len(INTEL_IDS) + len(ids) <= INTEL_MAX:
-                INTEL_IDS.update(ids)
-            if len(INTEL_TOKENS) + len(toks) <= INTEL_MAX:
-                INTEL_TOKENS.update(toks)
+            INTEL_IDS.add(sender, ids)             # capped per message and per sender; expires after INTEL_TTL
+            INTEL_TOKENS.add(sender, toks)
             if d.get("surge") is True:                                 # Hercules: a swarm is out there
                 note_trigger("hercules_surge", time.time(), "hercules|hercules")
         return 200, None
@@ -701,8 +834,27 @@ def spider_flag(flag):
         SPIDER_FLAGS.append({"at_s": round(flag["t"] - STATE["start"], 1), "subject": subject, "rule": flag["rule"],
                              "evidence": flag["evidence"], "real_products_held_when_flagged": len(held)})
         event("SPIDER_FLAG", subject, f"{flag['rule']}: {flag['evidence']}")
-        if SPIDER_MODE == "seal" and flag["rule"] != "component_changed":
-            SPIDER_SEALED.add(subject)
+        if SPIDER_MODE == "seal" and flag["rule"] not in ("component_changed", "fleet_tail"):
+            until = flag["t"] + SPIDER.policy.seal_ttl if SPIDER is not None else float("inf")
+            for who in flag.get("seal", [subject]):
+                SPIDER_SEALED[who] = max(SPIDER_SEALED.get(who, 0.0), until)
+    if ALERTER is not None:
+        did = ("Judith is silently showing this visitor the shadow site." if SPIDER_MODE == "seal"
+               and flag.get("seal", [subject]) and flag["rule"] != "fleet_tail"
+               else "Nothing was blocked: this flag is for people only.")
+        spider_mod.alert_flag(ALERTER, flag, f"shop on {HOST}:{PORT}", did)
+
+
+def spider_sealed(address, client, now):
+    """Is this visitor under a Spider seal? Seals expire after SPIDER_SEAL_TTL (Nov 25 finding
+    20261125-8: a Spider seal used to last forever, so a carrier address stayed in the shadow for good)."""
+    for who in (address, client):
+        until = SPIDER_SEALED.get(who)
+        if until is not None:
+            if now < until:
+                return True
+            del SPIDER_SEALED[who]
+    return False
 
 
 def start_spider(flag_log=None):
@@ -721,15 +873,42 @@ class ShopServer(ThreadingHTTPServer):
     daemon_threads = True
 
 
+def make_verifier(environ, quorum, me=None):
+    """Per-plant keys when DARWIN_INTEL_KEYS is set, else the shared key. A quorum of 2 or more is refused
+    with a shared key: whoever steals that one key can sign as every witness."""
+    keys = intel.keys_from_env(environ)
+    if keys:
+        if not me:
+            raise intel.IntelError("per-plant keys need INTEL_ME (this receiver's name, e.g. judith), so that "
+                                   "a message addressed to Venus cannot be replayed into Judith")
+        return intel.Verifier(keys=keys, me=me)
+    if quorum >= 2:
+        raise intel.IntelError("INTEL_QUORUM=2 or more needs per-plant keys (DARWIN_INTEL_KEYS): with one "
+                               "shared key, one stolen key can sign as every witness")
+    return intel.Verifier(intel.key_from_env(environ), me=me)
+
+
 def main():
-    global INTEL_VERIFIER
+    global INTEL_VERIFIER, ALERTER
+    if ALERTS_FILE:
+        try:
+            with open(ALERTS_FILE, encoding="utf-8") as f:
+                ALERTER = alerts.from_config(json.load(f), f"shop on {HOST}:{PORT}",
+                                             log_path=results_path("alerts.jsonl"))
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            sys.exit(f"ALERTS={ALERTS_FILE}: {e}")
     if INTEL_ON:
         try:
-            INTEL_VERIFIER = intel.Verifier(intel.key_from_env())
+            INTEL_VERIFIER = make_verifier(os.environ, INTEL_QUORUM, INTEL_ME)
         except intel.IntelError as e:
             sys.exit(f"INTEL=on but {e}")
     if SPIDER_MODE in ("alert", "seal"):
         start_spider(os.environ.get("SPIDER_LOG", results_path("spider_flags.jsonl")))
+    if SPIDER is not None and HOST not in ("127.0.0.1", "localhost", "::1") and \
+            [str(n) for n in SPIDER.policy.crowd_nets] == ["100.64.0.0/10"] and not SPIDER.policy.crowd_alert:
+        print("NOTE: SPIDER_CROWD_NETS lists only 100.64.0.0/10. On the open internet carriers' CGNAT users "
+              "arrive from the carriers' PUBLIC ranges, so list those (and your offices) in SPIDER_CROWD_NETS, "
+              "or many people behind one address can be sealed together.", file=sys.stderr)
     if HOST not in ("127.0.0.1", "localhost", "::1"):
         print(f"WARNING: binding to {HOST}. This is a research prototype; see the limits in README.md "
               "before exposing it to a network.", file=sys.stderr)

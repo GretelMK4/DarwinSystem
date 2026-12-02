@@ -119,6 +119,8 @@ def issue(token: str, where: str, level: int = 0) -> str:
     """Register every secret the trap hands out, so we recognise it if used."""
     with LOCK:
         HONEYTOKENS.setdefault(token, {"issued_at": where, "level": level})
+        while len(HONEYTOKENS) > MAX_HONEYTOKENS:
+            del HONEYTOKENS[next(iter(HONEYTOKENS))]
     return token
 
 
@@ -127,8 +129,12 @@ def event(kind: str, client: str, detail: str):
         EVENTS.appendleft({"t": time.time(), "kind": kind, "client": client, "detail": detail})
 
 
+SEED_SECRET = ""                 # the front door sets this, so bait cannot be recomputed from the public code
+MAX_HONEYTOKENS = 200_000        # oldest are forgotten past this, so a visitor cannot grow the table forever
+
+
 def rng_for(seed: str) -> random.Random:
-    return random.Random(int(hashlib.sha256(seed.encode()).hexdigest(), 16))
+    return random.Random(int(hashlib.sha256((SEED_SECRET + seed).encode()).hexdigest(), 16))
 
 
 def tok(r: random.Random, n: int = 32) -> str:
