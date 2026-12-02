@@ -359,6 +359,75 @@ Not done, and why:
   User-Agents. Nothing here has been tested against an attacker with many addresses.
 - Venus has no device code.
 
+## 4b. Since the release
+
+**Nightly lab (25 and 27 November 2026).** Two rounds of in-process simulations
+(`simulations/nightly/`, virtual clock, no network) attacked the release with swarms
+spread over thousands of addresses, crowds behind one shared address, and a
+compromised Hercules. The numbers below are as reported by those runs in pull requests
+4 and 5. They were not re-run for this update, and every one is a simulation.
+
+What they changed in the code:
+
+- **Fakes and hidden-link numbers are keyed by a secret** (`DARWIN_SHADOW_SECRET`).
+  Before, anyone with the public code could work out every fake offline.
+- **Spider seals expire** (six hours by default). A product shown as a fake stays fake
+  for that visitor.
+- **A site-wide Spider rule** (`fleet_tail`) for swarms that take a few products from
+  each of many addresses. It limits how fast such a swarm can copy; a swarm patient
+  enough to stay under it still copies everything.
+- **Shared addresses.** For addresses the owner lists as shared (`SPIDER_CROWD_NETS`,
+  by default only the carrier range 100.64.0.0/10), the Spider judges each browser
+  separately and caps what the address can take. Reported effect: households behind
+  one carrier address shown fakes fell from about 77% to between 0 and 1.7%.
+- **Sealing no longer shows in page timing** (`DRIP_EVEN`).
+- **Intel:** a key per plant (`DARWIN_INTEL_KEYS`), messages tied to one receiver,
+  reports that expire, a rule that two plants must agree before an identity is sealed
+  (on automatically when per-plant keys are set), and fake keys that the receiver can
+  check, so a compromised plant cannot get real customers' keys sealed.
+
+What they left open:
+
+- An attacker who fetches products again from a clean second identity can still
+  compare copies and find the fakes.
+- A slow or slowly growing swarm over many addresses still copies the catalog.
+- An attacker inside a listed shared range who rotates browser strings still gets
+  about 600 products a day, and one who copies the most common browser string can get
+  about a quarter of the real households on that address shown fakes.
+- Bait routes answer more slowly per byte than real pages.
+- The red-team target still signs intel with one shared key.
+
+**Phase 3 prototype (open pull request 3).** `darwin/comms.py`: one key pair per
+Hercules, receivers that hold only public keys, heartbeats, relays between Judith and
+Venus, and seals that need two witnesses. Not connected to the servers. Its results
+are in that pull request.
+
+**Tripwire kit (1 December 2026).** `darwin/tripwire/` and `darwin/alerts.py`: decoy
+files, a decoy sign-in server and alerts by email or webhook, for one computer or file
+server. Command: `python -m simulations.tripwire.trial` (pretend file server of 20
+folders x 50 files in a scratch folder, decoys in 3 folders, real clock, alerts counted
+when they arrive at a local webhook, three runs each, Linux).
+
+| Simulated visitor | Result |
+|---|---|
+| Office work, 30 s, about 1,480 actions on ordinary files | no alerts |
+| Backup reading every file once | one medium "decoy opened" alert (false alarm) |
+| Password hunter that tries 3 logins found in decoy files | "decoy opened" alert after 2.0 s; "planted login used" within 0.1 s; 9 of 9 alerts named the right file |
+| Port scan of 3 decoy ports | one alert |
+| File scrambler, 20 files/s | alert 2.0 s after the first decoy; 37 to 277 of 1,000 ordinary files already scrambled (median 237) |
+| File scrambler, 200 files/s | alert after 2.0 s; 389 to 793 already scrambled (median 397) |
+| File scrambler, 2,000 files/s | alert after 1.8 s; all 1,000 already scrambled |
+| Scrambler that skips the public default decoy names | no alert; all 1,000 scrambled |
+
+How much weight this carries: little beyond "the mechanism works". The visitors were
+written by the same team as the kit, on one Linux machine. The scrambler's speed, its
+folder order and the share of folders holding decoys are assumptions, and they decide
+the "already scrambled" figures. The kit only detects: a fast scrambler finishes a
+small server before a person could act on the alert. Not tested on Windows, macOS or
+network shares, and never against a real intruder.
+
+112 automated tests (86 before the kit, 26 for it).
+
 ## 5. Known weaknesses
 
 1. Without the Spider, a patient swarm that stays under the thresholds is not detected
@@ -377,5 +446,9 @@ Not done, and why:
 7. Visitors are identified by address plus User-Agent. People sharing both look like one
    visitor, and an attacker can change both freely.
 8. Server state grows without limit, and the stats and dashboard ports have no login.
-9. One shared key signs all intel, and intel is not encrypted.
+9. One shared key signs all intel unless a key per plant is set, and intel is not
+   encrypted.
 10. Thresholds were tuned to simulated shoppers. Real traffic will need different ones.
+11. The tripwire kit detects and does not prevent. Anyone with administrator rights on
+    its machine can stop it or read which files are decoys, and an intruder who knows
+    the default decoy names (this code is public) can avoid them.

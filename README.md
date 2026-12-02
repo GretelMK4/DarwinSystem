@@ -8,6 +8,10 @@ convincing fakes, and warn people early.
 > **Research prototype.** Tested only in simulations, including live red-team attacks
 > by Claude Opus 5.5 (medium effort) and Claude Fable 5.2 agents. Not yet tested on production systems.
 
+**Want something you can install today?** The [tripwire kit](docs/TRIPWIRE.md) puts decoy
+files and a decoy sign-in page on one computer or file server and emails a person when
+anything touches them. It is the first part of Darwin built for a real machine.
+
 A project of **GretelMK4**. Apache License 2.0. Python standard library only.
 
 ## The idea
@@ -54,8 +58,10 @@ Be clear about this before you rely on anything here.
 | Judith's pitcher (`darwin/judith/pitcher.py`) | Working local server: bait, maze, fake API, one-way seal, scouts, catch and release, dashboard |
 | Judith's shop (`darwin/judith/shop.py`) | Working local server: five pitchers, lockdown, shadow site and shield, hidden links, crowd tripwires, signed intel intake, verified-crawler protection |
 | Hercules (`darwin/hercules/honeyfarm.py`) | Working local library: a farm of fake sites on localhost ports |
-| The Spider (`darwin/judith/spider.py`) | Working first version of the phase 2 watcher, on by default: it flags for people and Judith silently seals the flagged address (`SPIDER=alert` to flag only): per-address ledger with owner-set rules, fingerprints of Darwin's own files |
-| Signed intel (`darwin/intel.py`) | Working: HMAC-SHA256 envelopes with replay protection |
+| The Spider (`darwin/judith/spider.py`) | Working first version of the phase 2 watcher, on by default: it flags for people and Judith silently seals the flagged address for six hours (`SPIDER=alert` to flag only): per-address ledger with owner-set rules, a site-wide rule for swarms spread over many addresses, gentler handling of addresses listed as shared, fingerprints of Darwin's own files |
+| Signed intel (`darwin/intel.py`) | Working: HMAC-SHA256 envelopes with replay protection; optional per-plant keys, messages addressed to one receiver, reports that expire and can need two plants to agree, fake keys a receiver can check |
+| **Tripwire kit** (`darwin/tripwire/`, `darwin/alerts.py`) | Working, installable: decoy files, a decoy sign-in server, alerts by email or webhook. Tested on Linux in a simulated trial only. [Guide](docs/TRIPWIRE.md) |
+| Protected communication, phase 3 (`darwin/comms.py`) | Prototype in an open pull request, not connected to the servers |
 | Crawler verification (`darwin/crawlers.py`) | Working, but tested only with fake DNS, never against live search-engine traffic |
 | **Venus** (`darwin/venus/`) | **Model only.** Two probability simulations of a phone. No app or on-device code exists |
 | Long-tail coverage detector, visible decoy products, behavioural linking, tail cap | **Model only** (`simulations/attackers/patient_swarm.py`). Not implemented in the shop |
@@ -76,6 +82,14 @@ python -m darwin.judith.pitcher
 python -m simulations.attackers.crawler greedy 20
 ```
 
+The tripwire kit on this machine (see [docs/TRIPWIRE.md](docs/TRIPWIRE.md)):
+
+```
+python -m darwin.tripwire init ~/tripwire --folder ~/Documents
+python -m darwin.tripwire plant ~/tripwire
+python -m darwin.tripwire run ~/tripwire
+```
+
 The full ecosystem against a 300-bot swarm (about one to two minutes):
 
 ```
@@ -90,7 +104,7 @@ python -m pip install pytest
 python -m pytest -q
 ```
 
-Everything binds to `127.0.0.1`. Results and logs are written to `results/`, which git
+Everything binds to `127.0.0.1` unless you change it. Results and logs are written to `results/`, which git
 ignores. The networked simulations use fixed ports (8088, 8089, 9000-9950): run one at
 a time.
 
@@ -101,15 +115,19 @@ darwin/
   judith/      pitcher.py, shop.py, spider.py, dashboard.html
   hercules/    honeyfarm.py
   venus/       flytrap_model.py, decoy_apps_model.py   (models only)
+  tripwire/    files.py, decoy.py, kit.py   (the installable kit)
+  alerts.py    email, webhook and log alerts for people
   intel.py     signed messages between the plants
   crawlers.py  verified search-crawler protection
 simulations/
   attackers/   crawler.py, swarm.py, ant_scouts.py, patient_swarm.py
   ecosystem/   fake_internet.py, full.py
   models/      infrastructure.py, corporate.py, real_attacks_replay.py, spider.py
+  nightly/     evening.py, n20261127.py   (many-address swarms, shared addresses, intel abuse)
   redteam/     target.py, score.py
+  tripwire/    trial.py
 tests/         unit and server tests
-docs/          FINDINGS.md, RESPONSIBLE_USE.md, writeup.html, redteam/ (raw red-team results)
+docs/          FINDINGS.md, TRIPWIRE.md, RESPONSIBLE_USE.md, writeup.html, redteam/ (raw red-team results)
 ```
 
 Every module's docstring explains its settings and how to run it.
@@ -183,10 +201,17 @@ the design sessions; its raw files are not in this repository yet.
   one or two runs each; results move from run to run.
 - **Not hardened.** The dashboard and stats ports have no login and rely on being bound
   to localhost. Per-visitor state is kept in memory without a size limit. The entry
-  puzzle costs a bot a fraction of a second per identity. All plants share one intel
-  key, and intel travels unencrypted.
-- **One address per swarm.** Every test used a single source address with rotating
-  User-Agents. Nothing here has been tested against an attacker with many addresses.
+  puzzle costs a bot a fraction of a second per identity. Unless you set a key per
+  plant (`DARWIN_INTEL_KEYS`), all plants share one intel key. Intel travels
+  unencrypted.
+- **Many addresses: simulated only.** The live tests used one address per attacker.
+  Swarms spread over thousands of addresses have been run only in the in-process
+  nightly simulations, which found that the Spider's site-wide rule limits how fast
+  such a swarm can copy but does not stop a patient one.
+- **A second, clean identity exposes the fakes.** An attacker who fetches the same
+  products again from an address the site has never flagged can compare the two copies.
+- **The tripwire kit only detects.** It tells a person; it stops nothing. In its trial a
+  fast file scrambler finished a small server before the alert could be acted on.
 - **Identity is IP address plus User-Agent.** Visitors behind one shared address with
   the same browser look like one visitor.
 - **Venus does not exist as software yet**, and what a phone platform allows a decoy
@@ -200,7 +225,8 @@ the design sessions; its raw files are not in this repository yet.
 |---|---|
 | **1. The three plants** | **Released.** Judith and Hercules as working local prototypes, Venus as a model. |
 | **2. The Spider** | **Released, first version.** Built, on by default, and it caught three patient AI agents in a live test. |
-| **3. Protected communication** | **Next.** Basic signing between Hercules and Judith is already in; the rest is not started. |
+| **3. Protected communication** | **In progress.** Signing, per-plant keys and two-plant agreement are in. A fuller prototype (per-plant public keys, heartbeats, cross-checking) is in an open pull request and not yet connected to the servers. |
+| **4. Venus** | **Started on computers, not on phones.** The tripwire kit is the first working piece. No phone app exists. |
 
 **Phase 1: the three plants.** Design complete and in this release.
 
@@ -209,14 +235,24 @@ cell. It inspects the site and Darwin itself on a slow cycle and flags whatever 
 owner has not approved, and Judith silently seals what it flags. It is not an AI agent.
 What phase 2 still owes before it can be called finished:
 
-- a test against attackers who spread across many addresses
-- thresholds set from real shopper traffic, and a way to handle people who share an address
+- a live test against attackers who spread across many addresses (simulated so far)
+- thresholds set from real shopper traffic (shared addresses are handled only when the
+  owner lists them)
 - the watcher extended beyond the web shop (databases, file stores, the other plants)
 - a test against an intruder who tampers with Darwin from the inside
 
 **Phase 3: protected communication.** Messages between the plants that cannot be forged,
-replayed, read or silenced: per-plant keys, key rotation, encrypted transport, and a
-Spider that cannot be switched off by whoever it is watching.
+replayed, read or silenced. Done: per-plant keys, messages tied to one receiver, and
+reports that need two plants to agree. Still owed: key rotation, encrypted transport,
+receivers that notice when a plant goes silent, and a Spider that cannot be switched
+off by whoever it is watching.
+
+**Phase 4: Venus.** Trigger hairs on people's own devices. The tripwire kit covers
+computers and file servers. Still owed: a phone app, and phones that pass warnings to
+each other and act as independent witnesses for Judith.
+
+**Soonest, for real usefulness:** the Spider's flags sent to a person through the same
+alerts as the tripwire kit, and a way to put Judith in front of an existing website.
 
 Also needed before anyone should depend on this: independent red teams, a few weeks of
 Judith and Hercules on an isolated server to see what real bots do, and a first Venus
