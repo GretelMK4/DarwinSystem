@@ -505,6 +505,7 @@ class FrontDoor:
                 h.send_header("Connection", "close")
                 h.close_connection = True
             h.end_headers()
+            self._count_page(h, reply, address, ua)          # before the body, so the ledger never lags the visitor
             if not no_body:
                 try:
                     while True:
@@ -516,8 +517,6 @@ class FrontDoor:
                         h.wfile.write(b"0\r\n\r\n")
                 except (http.client.HTTPException, OSError):
                     h.close_connection = True               # either side went away mid-body
-                    return
-            self._count_page(h, reply, address, ua)
         finally:
             conn.close()
 
