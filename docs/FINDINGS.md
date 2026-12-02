@@ -426,7 +426,35 @@ the "already scrambled" figures. The kit only detects: a fast scrambler finishes
 small server before a person could act on the alert. Not tested on Windows, macOS or
 network shares, and never against a real intruder.
 
-112 automated tests (86 before the kit, 26 for it).
+**Judith's front door (1 December 2026).** `darwin/judith/frontdoor.py`: a pass-through
+proxy that puts bait paths and the Spider, alert-only, in front of an existing website,
+with alerts and a daily summary. The demonstration shop can now send its Spider flags
+to people too (`ALERTS=<file>`). Command: `python -m simulations.frontdoor.trial`
+(pretend school-district site of 340 pages, visitors each from their own address, time
+compressed, Linux, one run).
+
+| Simulated visitor | Result |
+|---|---|
+| 345 requests fetched directly and through the front door | all identical, byte for byte |
+| Added delay | 0.6 ms direct, 1.2 ms through (same machine) |
+| 150 people, 1,456 page views | no alerts |
+| 80 people behind one address, not listed as shared | one false alarm (180 different pages between them) |
+| The same address listed as shared | no alerts |
+| Verified search crawler reading all 340 pages | no alerts |
+| Fast copier, 300 pages in order | flagged for breadth, enumeration and timing; first alert after 2 s, about 58 pages in |
+| Patient copier, 200 pages, random order, irregular gaps | flagged for breadth; alert arrived when it held 155 pages |
+| Copier spread over 100 addresses, 4 pages each | not detected |
+| Scanner probing 25 well-known paths | no alerts; counted for the summary |
+| Scanner exploring the bait, then trying a fake key on a real page | two alerts |
+
+How much weight this carries: it shows the proxy passed these requests through
+unchanged and that the Spider's per-address rules work on a site other than the demo
+shop. It says nothing about real traffic, real proxies in front of it, or load. The
+front door stops nothing: every copier received every page it asked for. The
+site-wide rule for many-address swarms could not fire in a two-minute trial.
+
+139 automated tests (86 at the last nightly lab, 26 for the tripwire kit, 27 for the
+front door).
 
 ## 5. Known weaknesses
 
@@ -452,3 +480,6 @@ network shares, and never against a real intruder.
 11. The tripwire kit detects and does not prevent. Anyone with administrator rights on
     its machine can stop it or read which files are decoys, and an intruder who knows
     the default decoy names (this code is public) can avoid them.
+12. The front door is alert-only, and it is a simple threaded proxy that must sit
+    behind a real web server. It sees only HTML page views, and it treats people who
+    share an address as one visitor unless that address is listed.

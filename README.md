@@ -10,7 +10,9 @@ convincing fakes, and warn people early.
 
 **Want something you can install today?** The [tripwire kit](docs/TRIPWIRE.md) puts decoy
 files and a decoy sign-in page on one computer or file server and emails a person when
-anything touches them. It is the first part of Darwin built for a real machine.
+anything touches them. The [front door](docs/FRONTDOOR.md) puts Judith's bait and the
+Spider in front of a website you already have, alert-only. Both are new and have only
+been tested in simulation.
 
 A project of **GretelMK4**. Apache License 2.0. Python standard library only.
 
@@ -61,6 +63,7 @@ Be clear about this before you rely on anything here.
 | The Spider (`darwin/judith/spider.py`) | Working first version of the phase 2 watcher, on by default: it flags for people and Judith silently seals the flagged address for six hours (`SPIDER=alert` to flag only): per-address ledger with owner-set rules, a site-wide rule for swarms spread over many addresses, gentler handling of addresses listed as shared, fingerprints of Darwin's own files |
 | Signed intel (`darwin/intel.py`) | Working: HMAC-SHA256 envelopes with replay protection; optional per-plant keys, messages addressed to one receiver, reports that expire and can need two plants to agree, fake keys a receiver can check |
 | **Tripwire kit** (`darwin/tripwire/`, `darwin/alerts.py`) | Working, installable: decoy files, a decoy sign-in server, alerts by email or webhook. Tested on Linux in a simulated trial only. [Guide](docs/TRIPWIRE.md) |
+| **Judith's front door** (`darwin/judith/frontdoor.py`) | Working: a pass-through proxy for an existing website with bait paths, the Spider in alert-only mode, alerts and a daily summary. Tested against a simulated site only. [Guide](docs/FRONTDOOR.md) |
 | Protected communication, phase 3 (`darwin/comms.py`) | Prototype in an open pull request, not connected to the servers |
 | Crawler verification (`darwin/crawlers.py`) | Working, but tested only with fake DNS, never against live search-engine traffic |
 | **Venus** (`darwin/venus/`) | **Model only.** Two probability simulations of a phone. No app or on-device code exists |
@@ -90,6 +93,13 @@ python -m darwin.tripwire plant ~/tripwire
 python -m darwin.tripwire run ~/tripwire
 ```
 
+The front door in front of a site of your own (see [docs/FRONTDOOR.md](docs/FRONTDOOR.md)):
+
+```
+python -m darwin.judith.frontdoor init ~/frontdoor --upstream http://127.0.0.1:8000
+python -m darwin.judith.frontdoor run ~/frontdoor
+```
+
 The full ecosystem against a 300-bot swarm (about one to two minutes):
 
 ```
@@ -112,7 +122,7 @@ a time.
 
 ```
 darwin/
-  judith/      pitcher.py, shop.py, spider.py, dashboard.html
+  judith/      pitcher.py, shop.py, spider.py, frontdoor.py, dashboard.html
   hercules/    honeyfarm.py
   venus/       flytrap_model.py, decoy_apps_model.py   (models only)
   tripwire/    files.py, decoy.py, kit.py   (the installable kit)
@@ -126,8 +136,9 @@ simulations/
   nightly/     evening.py, n20261127.py   (many-address swarms, shared addresses, intel abuse)
   redteam/     target.py, score.py
   tripwire/    trial.py
+  frontdoor/   trial.py
 tests/         unit and server tests
-docs/          FINDINGS.md, TRIPWIRE.md, RESPONSIBLE_USE.md, writeup.html, redteam/ (raw red-team results)
+docs/          FINDINGS.md, TRIPWIRE.md, FRONTDOOR.md, RESPONSIBLE_USE.md, writeup.html, redteam/ (raw red-team results)
 ```
 
 Every module's docstring explains its settings and how to run it.
@@ -210,6 +221,9 @@ the design sessions; its raw files are not in this repository yet.
   such a swarm can copy but does not stop a patient one.
 - **A second, clean identity exposes the fakes.** An attacker who fetches the same
   products again from an address the site has never flagged can compare the two copies.
+- **The front door only watches.** It passes every request through and tells a person.
+  In its trial a copier spread over 100 addresses was not noticed, and people sharing
+  one address rang a false alarm until that address was listed as shared.
 - **The tripwire kit only detects.** It tells a person; it stops nothing. In its trial a
   fast file scrambler finished a small server before the alert could be acted on.
 - **Identity is IP address plus User-Agent.** Visitors behind one shared address with
@@ -251,8 +265,9 @@ off by whoever it is watching.
 computers and file servers. Still owed: a phone app, and phones that pass warnings to
 each other and act as independent witnesses for Judith.
 
-**Soonest, for real usefulness:** the Spider's flags sent to a person through the same
-alerts as the tripwire kit, and a way to put Judith in front of an existing website.
+**Soonest, for real usefulness:** the tripwire kit and the front door run somewhere
+real (a machine and a small site we own, on the open internet) for a few weeks, so
+that their limits are set from real traffic and not from simulations.
 
 Also needed before anyone should depend on this: independent red teams, a few weeks of
 Judith and Hercules on an isolated server to see what real bots do, and a first Venus
