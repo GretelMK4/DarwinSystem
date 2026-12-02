@@ -16,8 +16,10 @@ Contributions that break it will not be merged.
    without reading the defence code first. Report what you got and how.
 3. **Real-world baselines.** Thresholds here were tuned to simulated traffic. Data on how
    real shoppers and real crawlers behave is welcome, with nothing personal in it.
-4. **The roadmap.** See the README: what the Spider (phase 2) still owes, and protected
-   communication between the plants (phase 3).
+4. **Run the tripwire kit somewhere real** (a machine you own) and tell us what it got
+   wrong: false alarms, file systems where it sees nothing, Windows and macOS.
+5. **The roadmap.** See the README: what the Spider (phase 2) still owes, protected
+   communication between the plants (phase 3), and Venus (phase 4).
 
 ## Ground rules for code
 
