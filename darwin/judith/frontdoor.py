@@ -43,6 +43,15 @@ Settings (<folder>/config.json)
                         ({"breadth": 150, "crowd_nets": "10.20.0.0/16"})
     spider.ignore       addresses or networks the Spider never records
     alerts              as in the tripwire kit, plus summary_hours
+    comms               optional: listen for Hercules decoy sites and a peer
+                        (the tripwire kit) over the phase 3 channel; see
+                        darwin/comms_net.py and docs/PHASE3.md. With it, the
+                        front door also tells you when two decoy sites report
+                        a sweep, when a visitor that two witnesses reported
+                        arrives here, and when the channel itself is being
+                        blocked or lied on. A Spider flag counts as this site's
+                        own sighting of a visitor: one decoy site plus the
+                        Spider is two witnesses.
 
 Limits, stated plainly
   - A threaded standard-library proxy for small sites. Run it BEHIND your
@@ -82,7 +91,7 @@ import urllib.parse
 import zlib
 from http.server import ThreadingHTTPServer
 
-from darwin import alerts, crawlers
+from darwin import alerts, comms_net, crawlers
 from darwin.httpbase import QuietHandler
 from darwin.judith import pitcher as ts
 from darwin.judith import spider as spider_mod
@@ -111,6 +120,7 @@ def default_config(upstream="http://127.0.0.1:8000", name="my-website", host="12
         "trusted_proxies": [],
         "bait": {"paths": ["/backup/", "/internal/", "/.git/", "/.env"], "api": None, "deep": 2},
         "spider": {"ignore": []},
+        "comms": None,
         "alerts": {"console": True, "email": None, "webhook": None,
                    "cooldown_seconds": 600, "hourly_cap": 30, "summary_hours": 24},
     }
@@ -147,6 +157,11 @@ def check_config(cfg) -> dict:
         alerts.sinks_from_config(cfg["alerts"])
     except (alerts.AlertError, KeyError, TypeError, ValueError) as e:
         raise ConfigError(f"spider or alerts settings: {e}")
+    if cfg["comms"]:
+        try:
+            comms_net.check_settings(cfg["comms"])
+        except (KeyError, TypeError, ValueError) as e:
+            raise ConfigError(f"comms settings: {e}")
     return cfg
 
 
@@ -241,6 +256,11 @@ class FrontDoor:
         self.alerter = alerter or alerts.from_config(self.cfg["alerts"], self.name, log, self.cfg.get("contact", ""))
         self.spider = spider_mod.Spider(_policy(self.cfg), on_flag=self._flag,
                                         flag_log=os.path.join(folder, "spider_flags.jsonl") if folder else None)
+        self.node = None
+        if self.cfg["comms"]:
+            self.node = comms_net.ReceiverNode(self.name, folder, self.cfg["comms"], on_action=self._comms_action,
+                                               on_flag=lambda f: comms_net.alert_flag(self.alerter, f, self.name),
+                                               is_shared=self.spider.crowd_address, clock=clock)
         self._bait_slots = threading.BoundedSemaphore(MAX_BAIT_AT_ONCE)
         self._lock = threading.Lock()
         self._server = None
@@ -285,11 +305,18 @@ class FrontDoor:
                    "Bait paths": ", ".join(self.bait_paths + ([self.bait_api] if self.bait_api else [])) or "none"}
         if self.skipped_bait:
             details["Bait paths NOT used (the real site answers them)"] = self.skipped_bait
+        if self.node:
+            self.node.start()
+            details["Listening for decoy sites on"] = f"{self.node.cfg['listen']['host']}:{self.node.port}"
+            details["Decoy sites approved"] = ", ".join(sorted(self.node.cfg["senders"])) or "none"
+            details["Peers"] = ", ".join(sorted(self.node.cfg["peers"])) or "none"
         self.alerter.alert("info", "started", f"Front door started for {self.name}", details, notify=True, force=True)
         return self
 
     def stop(self):
         self.spider.stop()
+        if self.node:
+            self.node.stop()
         if self._server:
             self._server.shutdown()
             self._server.server_close()
@@ -361,7 +388,16 @@ class FrontDoor:
         address = self.client_address(h)
         ua = h.headers.get("User-Agent", "")[:300]
         path = urllib.parse.urlsplit(h.path).path
-        self._fake_key_check(h, address, path)
+        self._fake_key_check(h, address, path, ua)
+        if self.node and self.node.is_sealed(f"{address}|{ua}"):
+            self.counts["reported visitors seen"] += 1
+            self.alerter.alert(
+                "high", "reported_visitor", f"A visitor that two witnesses reported is on {self.name}",
+                {"Source address": address, "Browser string": alerts.clean(ua, 120) or "(none)",
+                 "Request": f"{h.command} {alerts.clean(path, 120)}"},
+                "This visitor was caught on decoy sites that no real person has a reason to visit (or on one "
+                "decoy site and by this site's own Spider), and is now here. Look the address up and consider "
+                "blocking it at your firewall or host. " + ONLY_RESPONSE, key=f"reported|{address}|{ua}")
         bait = self.bait_for(path)
         if bait is not None:
             return self._serve_bait(h, bait, path, address, ua)
@@ -369,7 +405,7 @@ class FrontDoor:
 
     # ---------- bait ----------
 
-    def _fake_key_check(self, h, address, path):
+    def _fake_key_check(self, h, address, path, ua=""):
         key = ts.key_from(h.headers)
         if not key:
             query = urllib.parse.parse_qs(urllib.parse.urlsplit(h.path).query)
@@ -379,8 +415,12 @@ class FrontDoor:
             return
         with ts.LOCK:
             info = ts.HONEYTOKENS.get(key)
+        if not info and self.node and self.node.knows_token(key):
+            info = {"issued_at": "a Hercules decoy site (reported over the channel)"}
         if info:
             self.counts["fake keys used"] += 1
+            if self.node:
+                self.node.local_evidence(f"{address}|{ua}")
             self.alerter.alert(
                 "high", "fake_key_used", f"A fake key from Judith's bait was used on {self.name} by {address}",
                 {"Source address": address, "Request": f"{h.command} {alerts.clean(path, 120)}",
@@ -411,6 +451,8 @@ class FrontDoor:
                 code, body, ctype = 200, ts.maze_file(path).encode(), "text/plain"
             depth = len([s for s in path[len(bait.rstrip("/")) if bait != "api" else 0:].split("/") if s])
             if bait != "api" and depth >= self.cfg["bait"]["deep"]:
+                if self.node:
+                    self.node.local_evidence(f"{address}|{ua}")
                 self.alerter.alert(
                     "medium", "bait_explored", f"{address} is exploring Judith's bait on {self.name}",
                     {"Source address": address, "Path": alerts.clean(path, 160),
@@ -543,6 +585,11 @@ class FrontDoor:
         with self._lock:
             self.counts["spider flags"] += 1
         subject = flag["subject"]
+        if self.node and flag["rule"] in ("breadth", "crowd_breadth", "enumeration", "metronome"):
+            if "|" in subject:                              # the Spider saw it itself: one witness
+                self.node.local_evidence(subject)
+            else:
+                self.node.local_evidence_address(subject)
         if flag["rule"] in ("breadth", "many_identities") and "|" not in subject and self.spider.crowd_address(subject):
             # an address the owner listed as shared: many people reading many pages is what it is for.
             # One browser on it doing a copier's work, or the address passing crowd_breadth, still rings.
@@ -550,6 +597,27 @@ class FrontDoor:
                                f"({self.name})", {"Subject": subject, "Rule": flag["rule"], "Evidence": flag["evidence"]})
             return
         spider_mod.alert_flag(self.alerter, flag, self.name, ONLY_RESPONSE)
+
+    def _comms_action(self, action):
+        what, support = action["action"], ", ".join(action["support"]) or "nobody"
+        if what == "lockdown":
+            self.alerter.alert(
+                "high", "sweep_reported", f"Two decoy sites report that a swarm is sweeping ({self.name})",
+                {"Reported by": support},
+                "Automated visitors are working through the decoy sites in numbers, which usually comes just "
+                "before or during a sweep of real sites. Watch this site's alerts closely for the next half "
+                "hour. " + ONLY_RESPONSE, key="sweep")
+        elif what == "seal":
+            self.alerter.alert("info", "visitor_reported", f"A visitor was reported by two witnesses ({self.name})",
+                               {"Visitor": alerts.clean(action["subject"], 200), "Witnesses": support})
+        elif "withdrawn" in what:
+            self.alerter.alert("medium", "report_withdrawn", f"An earlier report was withdrawn ({self.name})",
+                               {"What": what, "About": alerts.clean(action["subject"], 200)},
+                               "It rested on a decoy site that is no longer believed.",
+                               key=f"withdrawn|{action['subject']}")
+        else:                                               # watch, elevated: one voice only, not yet believed
+            self.alerter.alert("info", "comms_note", f"{what} ({self.name})",
+                               {"About": alerts.clean(action["subject"], 200), "Reported by": support})
 
     def tick(self):
         """Send the periodic summary when it is due. Called from the run loop."""
@@ -573,6 +641,7 @@ class FrontDoor:
              "Requests to bait paths": f"{counts['bait requests']} from {len(bait_by)} addresses",
              "Spider flags": counts["spider flags"],
              "Fake keys used": counts["fake keys used"],
+             "Requests from visitors reported by two witnesses": counts["reported visitors seen"],
              "Errors reaching the real site": counts["upstream errors"]},
             "Nothing, unless a number surprises you. If the busiest ordinary addresses come close to the "
             "Spider's limit, raise spider.breadth or list shared addresses in spider.crowd_nets.",

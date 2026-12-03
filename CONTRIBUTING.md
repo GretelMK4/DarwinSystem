@@ -24,7 +24,9 @@ Contributions that break it will not be merged.
 
 ## Ground rules for code
 
-- **Standard library only.** No third-party runtime dependencies.
+- **Standard library only.** The phase 3 channel uses the `cryptography` package when
+  it is installed and its own built-in signature code when it is not, so nothing is
+  required.
 - **Attacker models stay on localhost** and stay abstract: behaviour, timing and
   decisions, with no real exploits, payloads or evasion code for real products.
   Do not submit scraping or attack tools.
@@ -40,7 +42,7 @@ Contributions that break it will not be merged.
 ```
 git clone https://github.com/GretelMK4/DarwinSystem
 cd DarwinSystem
-python -m pip install pytest pyflakes
+python -m pip install pytest pyflakes cryptography
 python -m pytest -q
 python -m pyflakes darwin simulations tests
 ```

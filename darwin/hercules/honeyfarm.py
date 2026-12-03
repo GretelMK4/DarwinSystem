@@ -202,7 +202,7 @@ class Hercules:
 
     def start(self):
         for s in self.sites:
-            srv = ThreadingHTTPServer(("127.0.0.1", s["port"]), self.handler(s))
+            srv = ThreadingHTTPServer((getattr(self, "host", "127.0.0.1"), s["port"]), self.handler(s))
             srv.daemon_threads = True
             threading.Thread(target=srv.serve_forever, daemon=True).start()
             self.servers.append(srv)

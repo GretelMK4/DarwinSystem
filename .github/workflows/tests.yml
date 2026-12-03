@@ -16,6 +16,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
-      - run: python -m pip install pytest pyflakes
+      - run: python -m pip install pytest pyflakes cryptography
       - run: python -m pyflakes darwin simulations tests
       - run: python -m pytest -q
+      - run: python -m pytest -q tests/test_ed25519.py tests/test_comms.py tests/test_comms_net.py
+        env:
+          DARWIN_ED25519: pure            # the same channel tests on the built-in signature code

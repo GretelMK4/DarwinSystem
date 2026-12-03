@@ -69,6 +69,17 @@ list.
 Alerts are set up exactly as in the [tripwire kit](TRIPWIRE.md): `alerts.email` or
 `alerts.webhook`.
 
+## Connecting it to the other plants
+
+Optional. With a `comms` block in `config.json` the front door listens for Hercules
+decoy farms and a tripwire kit over the protected channel
+([PHASE3.md](PHASE3.md) has the set-up). It then also tells you when two decoy farms
+report a sweep, when a visitor that two witnesses reported arrives on your site, when
+a fake key a decoy farm handed out is used here, and when the channel itself is being
+blocked or lied on. A Spider flag counts as the site's own sighting of a visitor, so
+one decoy farm plus the Spider makes two witnesses. Tested between processes on one
+machine only.
+
 ## Tuning it to your site
 
 - **Shared addresses.** A school, an office or a campus behind one address will pass

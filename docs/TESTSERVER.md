@@ -1,0 +1,119 @@
+# The test server
+
+One small rented server, on the open internet, running the whole Darwin System at
+once, so that its limits can be set from real traffic instead of simulations.
+
+> **Research prototype on a public address.** Everything that connects is recorded
+> (address and browser string). The server exists to be probed; put nothing else on
+> it, and nothing you care about.
+
+## What runs on it
+
+| Part | Where | What visitors see |
+|---|---|---|
+| A pretend website for an invented parts supplier (410 pages) | port 80, through Judith's front door | an ordinary small catalogue site |
+| Judith's bait | port 80: `/backup/`, `/.env`, `/.git/`, `/internal/` | generated folders, files and fake keys |
+| Two Hercules decoy farms | ports 8080-8081 and 8888-8889 | four fake sites, nothing real behind them |
+| The tripwire kit's decoy sign-in page and ports | 8000, and 2222, 3389, 5900 | a staff sign-in page that never lets anyone in; ports that accept and hang up |
+| The tripwire kit's decoy files | `/srv/darwin-share` on the server itself | nothing: only someone who has broken into the server can touch them |
+| The protected channel between the plants | this machine only (8091, 8092) | nothing |
+
+The pretend site asks search engines and well-behaved crawlers to stay away
+(`robots.txt` and a noindex tag on every page) and has no forms, so ordinary people
+should not land on it and it collects nothing from anyone who does. What arrives is
+mostly scanners and bots that ignore those requests, which is the traffic worth
+studying.
+
+Everything runs as an unprivileged user (`darwin`) under systemd with memory and task
+limits. The setup does not touch SSH, the firewall, or anything else on the server
+except nginx's stock welcome page.
+
+## Set it up
+
+On a fresh **Ubuntu 22.04 or newer** (or Debian 12) server, logged in over SSH:
+
+```
+sudo apt-get update && sudo apt-get install -y git
+git clone https://github.com/GretelMK4/DarwinSystem
+cd DarwinSystem
+sudo bash deploy/setup.sh
+```
+
+It takes a minute or two and ends with a list of checks. All should say `ok`.
+Running it again is safe: keys and any settings you edited are kept.
+
+## Look at what happened
+
+```
+sudo darwin-report          # the last 24 hours
+sudo darwin-report 168      # the last week
+```
+
+The report is one page of plain text: requests to the pretend site, the paths and
+browser strings scanners used, Spider flags, bait explored, fake keys used, what the
+decoy farms caught, and whether the channel raised anything. Visitor addresses have
+their last part replaced with `x`, so the report is safe to paste into a chat or an
+issue. `--full` shows whole addresses; keep that version to yourself.
+
+The line to watch most closely is **"decoy FILES touched or planted logins used"**.
+Internet scanners cannot reach those files. If that section is ever not empty,
+someone is inside the server itself: stop it and rebuild it.
+
+## What to expect
+
+- **Within hours:** probes of `/.env`, `/.git/config`, `/wp-login.php` and similar on
+  port 80 and on the decoy farms, and connections to 3389 and 2222. This is the
+  internet's background noise and it never stops.
+- **Password guessing against the server's real SSH port.** That is not Darwin; every
+  server gets it. Use SSH keys or a long random password.
+- **Possibly an email from the hosting company.** A decoy sign-in page or fake keys can
+  be mistaken for something malicious by an automated scanner. Answer within their
+  deadline and explain that it is a defensive research honeypot that uses invented
+  names, records no passwords and attacks nothing. If they ask you to stop, run the
+  uninstall script.
+
+## What we want to learn
+
+1. How many different pages a day ordinary scanners and crawlers read, so the Spider's
+   limit (150) can be judged against something real.
+2. Whether anything takes Judith's bait beyond a single probe, and whether fake keys
+   are ever tried.
+3. Whether the same visitor turns up on both decoy farms and then on the site, which
+   is what the two-witness rule depends on.
+4. How often the channel flags something when nobody is attacking it.
+5. What breaks: errors, memory growth, anything the simulations never showed.
+
+## Email alerts (optional)
+
+Out of the box nothing is emailed; everything goes to the logs and the report. To get
+the front door's alerts by email or webhook, edit `alerts` in
+`/var/lib/darwin/frontdoor/config.json` as described in [TRIPWIRE.md](TRIPWIRE.md) and
+run `sudo systemctl restart darwin-frontdoor`. Leave the tripwire kit on logs only
+here: on a public address its decoy ports are touched constantly.
+
+## Stop it
+
+```
+sudo bash /opt/darwin/DarwinSystem/deploy/uninstall.sh            # stop; keep logs and keys
+sudo bash /opt/darwin/DarwinSystem/deploy/uninstall.sh --purge    # stop and delete everything
+```
+
+## Visitor data
+
+The logs hold the addresses and browser strings of whatever connected. They are kept
+for 30 days and then deleted automatically. Do not publish whole addresses, and do
+not use them to contact, scan or probe anyone: Darwin is defensive only. The
+[responsible-use charter](RESPONSIBLE_USE.md) applies.
+
+## Limits
+
+- One machine and one address. The decoy farms and the site Judith protects share an
+  address, which a careful attacker could notice.
+- No HTTPS. There is no domain name, so the site is reachable by address only.
+- The setup script was tested on Ubuntu 24.04 in a container without systemd; the
+  systemd units themselves were checked for syntax but first run for real on your
+  server.
+- The fake keys in the bait use a format that looks like a well-known payment
+  provider's keys. They are random and work nowhere.
+- A server that advertises decoys is still a server. Keep it updated, and do not reuse
+  its passwords anywhere.
