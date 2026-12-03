@@ -181,6 +181,7 @@ class Receiver:
         self._peers = {pid: self._public(pk) for pid, pk in (peers or {}).items()}
         self._on_action, self._on_flag = on_action, on_flag
         self._is_shared = is_shared or (lambda address: False)
+        self._based = set()                               # (sender, stream) whose numbering has a starting point
         self._local_addr = {}                             # address -> when this receiver itself saw it misbehave
         self._seen = {}                                   # (sender, stream, seq) -> (digest, message time, signature)
         self._high = collections.defaultdict(int)         # (sender, stream) -> highest number seen
@@ -283,7 +284,9 @@ class Receiver:
             claimed = payload.get("intel_seq", 0)
             if "intel" in self.streams and isinstance(claimed, int):
                 high = self._high[(sender, "intel")]
-                if claimed - high > MAX_GAP:
+                if (sender, "intel") not in self._based:
+                    self._based.add((sender, "intel"))      # first word on this: nothing to compare with yet
+                elif claimed - high > MAX_GAP:
                     self._flag(now, "jump", f"{sender} intel", f"intel numbering from {sender} jumped from "
                                f"#{high} to #{claimed}")
                 else:
@@ -302,7 +305,11 @@ class Receiver:
         if relayed_by is not None:
             self._relay_only[(sender, stream, seq)] = (now, relayed_by)   # flagged in tick() if no direct copy follows
         high = self._high[(sender, stream)]
-        if seq - high - 1 > MAX_GAP:
+        if (sender, stream) not in self._based:
+            # The first this receiver has heard of this sender's numbering. Whatever came before (the
+            # receiver was not running yet, or has just been restarted) is not a loss it can know about.
+            self._based.add((sender, stream))
+        elif seq - high - 1 > MAX_GAP:
             # a restart that lost its numbers, or someone else using the key: say so once, and do not
             # report every skipped number as a lost message (that would bury people in flags)
             self._flag(now, "jump", f"{sender} {stream}", f"{stream} numbering from {sender} jumped from "

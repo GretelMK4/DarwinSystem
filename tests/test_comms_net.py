@@ -333,3 +333,16 @@ def test_hercules_runner_sends_heartbeats_and_what_it_catches(tmp_path, node):
     finally:
         link.stop()
         herc.stop()
+
+
+def test_a_receiver_that_starts_late_does_not_cry_wolf():
+    h = comms.Sender("hercules-1", seq={"warning": 4000, "intel": 900})   # a farm that has been running for days
+    r = comms.Receiver("judith", {"hercules-1": h.public_key})            # a receiver that has just (re)started
+    r.receive(h.heartbeat(0), 0)
+    r.receive(h.intel(1, ["203.0.113.5|bot"]), 1)
+    r.tick(60)
+    assert r.flags == []
+    h.heartbeat(61)                                                        # from now on, losses are noticed
+    r.receive(h.heartbeat(62), 62)
+    r.tick(120)
+    assert [f["flag"] for f in r.flags] == ["gap"]

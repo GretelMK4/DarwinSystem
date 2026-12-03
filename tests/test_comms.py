@@ -110,6 +110,7 @@ def test_gaps_and_silence_are_flagged():
 
 def test_heartbeat_reveals_missing_intel():
     (h1, *_), r, _ = setup()
+    r.receive(h1.heartbeat(0), 0)                              # the receiver now knows where the numbers stand
     h1.intel(5, ["203.0.113.5|bot"])                           # lost on the way
     r.receive(h1.heartbeat(30), 30)
     r.tick(100)

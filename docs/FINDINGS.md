@@ -500,7 +500,16 @@ How much weight this carries: the mechanism works between real processes. It has
 crossed a real network, the attackers are ours, two stolen keys still win, and the
 signature code has had no outside review.
 
-175 automated tests.
+**Test server kit (2 December 2026).** `deploy/setup.sh` installs the pretend site
+behind the front door, two decoy farms, the tripwire kit and the channel on one Ubuntu
+server; `darwin-report` prints what happened. Installed, uninstalled and reinstalled
+in an Ubuntu 24.04 container (without systemd), with simulated visitors, a copier, a
+scanner and a sweep sent through it: every check passed and each kind of event showed
+up in the report. Running it there found that a receiver starting after its senders
+raised a false "message lost" flag at every start; a receiver now takes the first
+number it hears from a sender as its starting point. No results from real traffic yet.
+
+176 automated tests.
 
 ## 5. Known weaknesses
 

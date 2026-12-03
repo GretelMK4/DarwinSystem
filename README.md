@@ -65,6 +65,7 @@ Be clear about this before you rely on anything here.
 | **Tripwire kit** (`darwin/tripwire/`, `darwin/alerts.py`) | Working, installable: decoy files, a decoy sign-in server, alerts by email or webhook. Tested on Linux in a simulated trial only. [Guide](docs/TRIPWIRE.md) |
 | **Judith's front door** (`darwin/judith/frontdoor.py`) | Working: a pass-through proxy for an existing website with bait paths, the Spider in alert-only mode, alerts and a daily summary. Tested against a simulated site only. [Guide](docs/FRONTDOOR.md) |
 | **Protected communication, phase 3** (`darwin/comms.py`, `darwin/comms_net.py`, `darwin/ed25519.py`) | Working between processes on one machine: a key pair per Hercules, heartbeats, two-witness rule, signed relays between Judith's front door and the tripwire kit. Never run across a real network. [Design and results](docs/PHASE3.md) |
+| Test server (`deploy/`) | One script that sets the whole system up on a small rented Ubuntu server, and a report tool. Tested in a container; not yet run on a real server. [Guide](docs/TESTSERVER.md) |
 | Hercules runner (`darwin/hercules/run.py`) | Working: runs a decoy farm on its own and reports to its receivers over the phase 3 channel |
 | Crawler verification (`darwin/crawlers.py`) | Working, but tested only with fake DNS, never against live search-engine traffic |
 | **Venus** (`darwin/venus/`) | **Model only.** Two probability simulations of a phone. No app or on-device code exists |
@@ -140,8 +141,9 @@ simulations/
   tripwire/    trial.py
   frontdoor/   trial.py
   comms/       live.py   (the phase 3 channel between real processes)
+deploy/        setup.sh, uninstall.sh, report.py   (the test server)
 tests/         unit and server tests
-docs/          FINDINGS.md, TRIPWIRE.md, FRONTDOOR.md, RESPONSIBLE_USE.md, writeup.html, redteam/ (raw red-team results)
+docs/          FINDINGS.md, TRIPWIRE.md, FRONTDOOR.md, PHASE3.md, TESTSERVER.md, RESPONSIBLE_USE.md, writeup.html, redteam/ (raw red-team results)
 ```
 
 Every module's docstring explains its settings and how to run it.
@@ -271,9 +273,9 @@ switched off by whoever it is watching. See [docs/PHASE3.md](docs/PHASE3.md).
 computers and file servers. Still owed: a phone app, and phones that pass warnings to
 each other and act as independent witnesses for Judith.
 
-**Soonest, for real usefulness:** the tripwire kit and the front door run somewhere
-real (a machine and a small site we own, on the open internet) for a few weeks, so
-that their limits are set from real traffic and not from simulations.
+**Soonest, for real usefulness:** the whole system on a small rented server on the open
+internet for a few weeks ([docs/TESTSERVER.md](docs/TESTSERVER.md)), so that its
+limits are set from real traffic and not from simulations.
 
 The phone side of phase 4 is a first Venus on a real phone (decoy files, a hidden decoy
 app, decoy aging), and then a network of them: phones that pass signed Hercules

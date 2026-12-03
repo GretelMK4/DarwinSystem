@@ -17,6 +17,7 @@ Settings (<folder>/config.json)
     intel            receiver addresses that also get visitor identities and the
                      fake keys handed out (Judith's front door only)
     heartbeat_every  seconds between heartbeats (default 30; receivers expect this)
+    stats_every      seconds between lines written to <folder>/stats.jsonl (default 300)
 
 A Hercules only sends. It listens for nothing from the receivers, and learns
 nothing from them: every message gets the same empty reply.
@@ -42,7 +43,7 @@ CONFIG = "config.json"
 def default_config(name="hercules-1") -> dict:
     return {"name": name, "sites": 3, "host": "127.0.0.1", "port_base": 9500, "diverse": True,
             "seed": secrets.randbelow(10 ** 9), "surge_n": 30, "surge_window": 10,
-            "warn": [], "intel": [], "heartbeat_every": 30}
+            "warn": [], "intel": [], "heartbeat_every": 30, "stats_every": 300}
 
 
 def load_config(folder) -> dict:
@@ -109,8 +110,18 @@ def main(argv=None):
     stop = []
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: stop.append(1))
+    stats_path, last = os.path.join(args.folder, "stats.jsonl"), 0.0
     while not stop:
         time.sleep(0.5)
+        if time.time() - last >= cfg["stats_every"]:          # a running record of what the farm has caught
+            last = time.time()
+            try:
+                with open(stats_path, "a", encoding="utf-8") as f:
+                    f.write(json.dumps(dict(herc.stats(), t=last, name=cfg["name"],
+                                            messages_sent=link.courier.sent,
+                                            messages_failed=link.courier.failed)) + "\n")
+            except OSError as e:
+                print(f"cannot write {stats_path}: {e}", file=sys.stderr)
     link.stop()
     herc.stop()
 
