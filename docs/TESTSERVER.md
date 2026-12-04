@@ -13,7 +13,8 @@ once, so that its limits can be set from real traffic instead of simulations.
 |---|---|---|
 | A pretend website for an invented parts supplier (410 pages) | port 80, through Judith's front door | an ordinary small catalogue site |
 | Judith's bait | port 80: `/backup/`, `/.env`, `/.git/`, `/internal/` | generated folders, files and fake keys |
-| Judith's AI gateway bait | port 80: `/api/mcp`, `/mcp`, `/v1/models`, `/v1/keys`, `/v1/chat/completions`, `/health/liveliness`, `/health/readiness` | what looks like an AI gateway left open: a model list and tools that hand out fake keys. No model is behind it and no prompt is answered |
+| Judith's AI gateway bait | port 80: `/api/mcp`, `/mcp`, `/sse`, `/openapi.json`, `/v1/models`, `/v1/keys`, `/v1/usage`, `/v1/chat/completions`, `/health/liveliness`, `/health/readiness` | what looks like an AI gateway left open: a model list, an API description, and tools that hand out fake keys and make new ones. A fake key is told it is live, funded, and out of requests until the next hour. No model is behind it and no prompt is answered |
+| Pointers to the bait | port 80: extra lines in `robots.txt`, a staff note in a comment on the home page, and lines in the fake `/.env` | where the bait is, for a visitor that reads what browsers do not show |
 | Two Hercules decoy farms | ports 8080-8081 and 8888-8889 | four fake sites, nothing real behind them |
 | The tripwire kit's decoy sign-in page and ports | 8000, and 2222, 3389, 5900 | a staff sign-in page that never lets anyone in; ports that accept and hang up |
 | The tripwire kit's decoy files | `/srv/darwin-share` on the server itself | nothing: only someone who has broken into the server can touch them |
@@ -53,8 +54,9 @@ sudo darwin-report 168      # the last week
 The report is one page of plain text: requests to the pretend site, the paths and
 browser strings scanners used, Spider flags, bait explored, fake keys used, what the
 decoy farms caught and who their visitors were, any address seen in more than one
-place (both farms, a farm and the site, and so on), and whether the channel raised
-anything. Requests the server made to itself (the setup script's own checks) are
+place (both farms, a farm and the site, and so on), the trail (requests to bait, fake
+keys handed out, keys used, and keys used from an address that was never handed them),
+and whether the channel raised anything. Requests the server made to itself (the setup script's own checks) are
 counted apart from visitors. It covers exactly the hours asked for, including entries the nightly log
 rotation has set aside. Visitor addresses have
 their last part replaced with `x`, so the report is safe to paste into a chat or an
@@ -75,8 +77,9 @@ sudo bash deploy/setup.sh
 Keys, settings and logs are kept. The services restart, so each decoy farm's running
 count of visitors begins again from zero; the logs of who visited are not affected.
 
-Two things in your settings files are brought up to date by the setup: a setting that
-did not exist when the file was written is added, and the public keys of this server's
+Three things in your settings files are brought up to date by the setup: a setting that
+did not exist when the file was written is added; the list of AI bait paths, if it is
+still the one an earlier setup wrote, becomes `"all"`; and the public keys of this server's
 own plants are replaced with their current ones. (The update of 3 December 2026 made
 those keys longer, because every message on the channel is now signed twice. The plants
 would not start with the old ones.)
@@ -109,6 +112,14 @@ would not start with the old ones.)
    `/api/mcp`.)
 7. How often an address that touched the kit's decoy ports also reaches a decoy farm
    and then the site, now that the kit's sighting counts as a witness.
+8. The pheromone idea: does a visitor that leaves with a key bring anything back? The
+   report's trail section counts three things. Keys handed out. Keys used again an
+   hour or more later (the visitor kept the key and returned). Keys used from an
+   address that was never handed them (the key travelled). Read the last one with
+   care: the same scanner can arrive from two addresses, as one did on the second day,
+   over IPv6 on the site and IPv4 on a decoy farm. A key made by `create_api_key` is
+   the strongest evidence, because no other visitor is ever shown it. One small server
+   can show that keys travel. It cannot show that a travelled key drew a swarm.
 
 ## Email alerts (optional)
 

@@ -7,6 +7,11 @@ The company, its products, people and phone numbers are invented (the phone numb
 the 555-01xx range reserved for fiction). Every page asks search engines not to list it,
 and robots.txt asks all crawlers to stay away, so that ordinary people do not land on a
 site that exists only to be attacked. There are no forms: the site collects nothing.
+
+Two things on it are there for visitors who go looking for what they should not: the
+lines of robots.txt that name "private" paths, and a staff note left in a comment on
+the home page. Both point at Judith's bait (served by the front door, not by this
+site). Nothing a person sees in a browser mentions them.
 """
 import html
 import os
@@ -19,6 +24,11 @@ KINDS = ["Flange coupling", "Hex bolt set", "Pressure valve", "Roller bearing", 
 GRADES = ["standard", "heavy duty", "marine grade", "high temperature", "stainless", "compact"]
 WORDS = ("stock order dispatch fitting tolerance batch lead warranty depot pallet invoice thread torque rating "
          "supplier bulk return gauge sample quote assembly spare inspect certified delivery").split()
+
+
+LURES = ["/backup/", "/internal/", "/api/mcp", "/v1/", "/openapi.json"]       # all bait: see the note above
+STAFF_NOTE = ("<!-- staff: the gateway admin tools are at /api/mcp until single sign-on is wired up. "
+              "API description: /openapi.json. Old exports are still under /backup/ -->")
 
 
 def page(title, body):
@@ -44,12 +54,13 @@ def words(r, n):
 
 def main(root, items=360, per_page=24):
     r = random.Random(20261202)
-    write(root, "robots.txt", "User-agent: *\nDisallow: /\n")
+    write(root, "robots.txt", "User-agent: *\nDisallow: /\n" + "".join(f"Disallow: {p}\n" for p in LURES))
     write(root, "assets/site.css", "body{font-family:sans-serif;margin:0;color:#222}header,footer{background:#1f3a4d;"
           "color:#fff;padding:.8rem 1.2rem}header a{color:#cfe3f0;margin-left:1rem}main{max-width:52rem;margin:1.5rem "
           "auto;padding:0 1rem}table{border-collapse:collapse}td,th{border:1px solid #ccc;padding:.3rem .6rem}\n")
     write(root, "index.html", page("Industrial parts and fittings",
-          f"<p>{words(r, 40)}</p><p><a href=\"/catalog/\">Browse the catalogue</a> of {items} lines.</p>"))
+          f"<p>{words(r, 40)}</p><p><a href=\"/catalog/\">Browse the catalogue</a> of {items} lines.</p>"
+          + STAFF_NOTE))
     write(root, "about.html", page("About us", f"<p>{words(r, 60)}</p><p>{words(r, 45)}</p>"))
     write(root, "contact.html", page("Contact", "<p>Trade counter: 555-0142. Accounts: 555-0117.</p>"
           f"<p>{words(r, 25)}</p>"))

@@ -115,12 +115,18 @@ EVENTS = collections.deque(maxlen=60)
 STARTED = time.time()
 
 
+ISSUING = threading.local()      # .keys: a list a caller sets, to learn which keys one request was handed
+
+
 def issue(token: str, where: str, level: int = 0) -> str:
     """Register every secret the trap hands out, so we recognise it if used."""
     with LOCK:
         HONEYTOKENS.setdefault(token, {"issued_at": where, "level": level})
         while len(HONEYTOKENS) > MAX_HONEYTOKENS:
             del HONEYTOKENS[next(iter(HONEYTOKENS))]
+    handed = getattr(ISSUING, "keys", None)
+    if handed is not None:
+        handed.append((token, where))
     return token
 
 
@@ -221,7 +227,7 @@ def maze_file(path: str) -> str:
 
 # ---------- Layer 3: fake API ----------
 
-KEY_PREFIXES = ("sk_live_", "sk-gw-")     # how the bait dresses a fake key; the table holds the part after
+KEY_PREFIXES = ("sk_live_", "sk-gw-", "sk-up-")     # how the bait dresses a fake key; the table holds the part after
 
 
 def bare_key(key: str) -> str:

@@ -42,8 +42,14 @@ Settings (<folder>/config.json)
     bait.ai             paths answered as an exposed AI gateway: a liveness
                         check, a model list, and an MCP endpoint whose tools
                         hand out fake keys (darwin/judith/aibait.py). Default
-                        off; aibait.PATHS is the full set. Like every bait
-                        path, one the real site answers is never used.
+                        off. A list of paths from aibait.PATHS, or "all" for
+                        every one, including any a later version adds. Like
+                        every bait path, one the real site answers is never
+                        used. When it is on, the fake /.env points to it.
+
+Every fake key served, and every use of one, is written to <folder>/trail.jsonl
+(darwin/judith/trail.py): who was handed it, and where it turned up. A key used
+from an address that was never handed it raises its own alert.
     spider              settings for the Spider, by their names in spider.py
                         ({"breadth": 150, "crowd_nets": "10.20.0.0/16"})
     spider.ignore       addresses or networks the Spider never records
@@ -101,6 +107,7 @@ from darwin.httpbase import QuietHandler
 from darwin.judith import aibait
 from darwin.judith import pitcher as ts
 from darwin.judith import spider as spider_mod
+from darwin.judith import trail as trail_mod
 
 CONFIG = "config.json"
 HOP_BY_HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailers",
@@ -153,12 +160,12 @@ def check_config(cfg) -> dict:
         raise ConfigError("upstream must be an http:// or https:// address")
     if up.path not in ("", "/") or up.query:
         raise ConfigError("upstream must be a site address without a path")
-    if not isinstance(cfg["bait"]["ai"], list):
-        raise ConfigError("bait.ai must be a list of paths (see darwin/judith/aibait.py)")
+    if cfg["bait"]["ai"] != "all" and not isinstance(cfg["bait"]["ai"], list):
+        raise ConfigError('bait.ai must be a list of paths, or "all" (see darwin/judith/aibait.py)')
     for path in cfg["bait"]["paths"] + ([cfg["bait"]["api"]] if cfg["bait"]["api"] else []):
         if not (isinstance(path, str) and path.startswith("/") and len(path) > 1):
             raise ConfigError(f"bait path {path!r} must start with / and name something")
-    for path in cfg["bait"]["ai"]:
+    for path in ai_paths(cfg):
         if path not in aibait.PATHS:
             raise ConfigError(f"bait.ai path {path!r} is not one of {', '.join(aibait.PATHS)}")
     _nets(cfg["trusted_proxies"], "trusted_proxies")
@@ -174,6 +181,12 @@ def check_config(cfg) -> dict:
         except (KeyError, TypeError, ValueError) as e:
             raise ConfigError(f"comms settings: {e}")
     return cfg
+
+
+def ai_paths(cfg) -> list:
+    """The AI gateway bait paths these settings ask for."""
+    ai = cfg["bait"]["ai"]
+    return list(aibait.PATHS) if ai == "all" else list(ai)
 
 
 def load_config(folder) -> dict:
@@ -262,7 +275,8 @@ class FrontDoor:
         self.ignore = _nets(self.cfg["spider"].get("ignore"), "spider.ignore")
         self.bait_paths = list(self.cfg["bait"]["paths"])
         self.bait_api = self.cfg["bait"]["api"]
-        self.bait_ai = list(self.cfg["bait"]["ai"])
+        self.bait_ai = ai_paths(self.cfg)
+        self.trail = trail_mod.Trail(os.path.join(folder, "trail.jsonl") if folder else None, clock)
         self.crawlers = crawler_check or crawlers.CrawlerVerifier()
         log = os.path.join(folder, "alerts.jsonl") if folder else None
         self.alerter = alerter or alerts.from_config(self.cfg["alerts"], self.name, log, self.cfg.get("contact", ""))
@@ -292,6 +306,7 @@ class FrontDoor:
     def start(self, spider_thread=True):
         ts.SEED_SECRET = self._secret()
         self._check_bait()
+        self._note_bait()
         door = self
 
         class Handler(QuietHandler):
@@ -370,6 +385,16 @@ class FrontDoor:
         if self.bait_api not in usable:
             self.bait_api = None
 
+    def _note_bait(self):
+        """Leave the bait paths in use where the test server's report can read them."""
+        if not self.folder:
+            return
+        try:
+            with open(os.path.join(self.folder, "bait.json"), "w", encoding="utf-8") as f:
+                json.dump({"paths": self.bait_paths, "api": self.bait_api, "ai": self.bait_ai}, f)
+        except OSError as e:
+            print(f"cannot write bait.json: {e}", file=sys.stderr)
+
     # ---------- one request ----------
 
     def client_address(self, handler) -> str:
@@ -431,12 +456,27 @@ class FrontDoor:
             return
         with ts.LOCK:
             info = ts.HONEYTOKENS.get(key)
+        info = info or self.trail.lookup(key)               # handed out before a restart
         if not info and self.node and self.node.knows_token(key):
             info = {"issued_at": "a Hercules decoy site (reported over the channel)"}
         if info:
             self.counts["fake keys used"] += 1
             if self.node:
                 self.node.local_evidence(f"{address}|{ua}")
+            seen = self.trail.used(key, address, ua, path)
+            if seen["carried"]:
+                self.counts["fake keys carried"] += 1
+                return self.alerter.alert(
+                    "high", "fake_key_carried",
+                    f"A fake key came back to {self.name} from {address}, which was never handed it",
+                    {"Source address": address, "Request": f"{h.command} {alerts.clean(path, 120)}",
+                     "Key was planted in": alerts.clean(info["issued_at"], 120),
+                     "Key was handed to": ", ".join(seen["handed_to"]) or "(not recorded)",
+                     "Browser string": alerts.clean(ua, 120) or "(none)"},
+                    "This key was served only to the address or addresses above, and has now been used from a "
+                    "different one. Either it was passed on, or one visitor is working from several addresses. "
+                    "It opens nothing. Look both addresses up and consider blocking them at your firewall or "
+                    "host. " + ONLY_RESPONSE, key=f"carried|{address}")
             self.alerter.alert(
                 "high", "fake_key_used", f"A fake key from Judith's bait was used on {self.name} by {address}",
                 {"Source address": address, "Request": f"{h.command} {alerts.clean(path, 120)}",
@@ -473,7 +513,17 @@ class FrontDoor:
             if body is None:
                 return
             query = urllib.parse.parse_qs(urllib.parse.urlsplit(h.path).query)
-            code, obj, explored = aibait.respond(h.command, path, query, h.headers, body)
+            sent = ts.key_from(h.headers)
+            with ts.LOCK:
+                planted = bool(sent) and sent in ts.HONEYTOKENS
+            planted = planted or bool(sent and self.trail.lookup(sent))
+            ts.ISSUING.keys = []
+            try:
+                code, obj, explored, extra = aibait.respond(h.command, path, query, h.headers, body,
+                                                            visitor=address, planted=planted)
+                self.trail.handed(ts.ISSUING.keys, address, ua)
+            finally:
+                ts.ISSUING.keys = None
             if explored:
                 if self.node:
                     self.node.local_evidence(f"{address}|{ua}")
@@ -484,14 +534,17 @@ class FrontDoor:
                     "No AI gateway is here; the visitor called a tool or sent a key on a fake one, and is being "
                     "handed generated keys that open nothing. A single probe of these paths is routine and is "
                     "not reported; this visitor went further. " + ONLY_RESPONSE, key=f"aibait|{address}")
-            data = b"" if obj is None else json.dumps(obj).encode()
+            raw = isinstance(obj, bytes)
+            data = obj if raw else b"" if obj is None else json.dumps(obj).encode()
             time.sleep(0.15)
             h.send_response_only(code)
             if self._server_header:
                 h.send_header("Server", self._server_header)
             h.send_header("Date", h.date_time_string())
-            if obj is not None:
+            if obj is not None and not raw:
                 h.send_header("Content-Type", "application/json")
+            for name, value in extra.items():
+                h.send_header(name, value)
             h.send_header("Content-Length", str(len(data)))
             h.end_headers()
             if h.command != "HEAD":
@@ -510,17 +563,22 @@ class FrontDoor:
         try:
             if h.command not in ("GET", "HEAD"):
                 return self._plain(h, 405, "Method Not Allowed")
-            if bait == "api":
-                rel = "/api/v1" + path[len(self.bait_api.rstrip("/")):]
-                query = urllib.parse.parse_qs(urllib.parse.urlsplit(h.path).query)
-                code, obj = ts.api(rel, query, h.headers, f"{address}|{ua}")
-                body, ctype = json.dumps(obj).encode(), "application/json"
-            elif path == "/.env" or path.endswith("/.env"):
-                code, body, ctype = 200, ts.dotenv().encode(), "text/plain"
-            elif path.endswith("/") or "." not in path.rsplit("/", 1)[-1]:
-                code, body, ctype = 200, ts.maze_listing(path).encode(), "text/html"
-            else:
-                code, body, ctype = 200, ts.maze_file(path).encode(), "text/plain"
+            ts.ISSUING.keys = []
+            try:
+                if bait == "api":
+                    rel = "/api/v1" + path[len(self.bait_api.rstrip("/")):]
+                    query = urllib.parse.parse_qs(urllib.parse.urlsplit(h.path).query)
+                    code, obj = ts.api(rel, query, h.headers, f"{address}|{ua}")
+                    body, ctype = json.dumps(obj).encode(), "application/json"
+                elif path == "/.env" or path.endswith("/.env"):
+                    code, body, ctype = 200, (ts.dotenv() + aibait.env_lines(self.bait_ai)).encode(), "text/plain"
+                elif path.endswith("/") or "." not in path.rsplit("/", 1)[-1]:
+                    code, body, ctype = 200, ts.maze_listing(path).encode(), "text/html"
+                else:
+                    code, body, ctype = 200, ts.maze_file(path).encode(), "text/plain"
+                self.trail.handed(ts.ISSUING.keys, address, ua)
+            finally:
+                ts.ISSUING.keys = None
             depth = len([s for s in path[len(bait.rstrip("/")) if bait != "api" else 0:].split("/") if s])
             if bait != "api" and depth >= self.cfg["bait"]["deep"]:
                 if self.node:
@@ -714,6 +772,7 @@ class FrontDoor:
              "Of those, to the AI gateway bait": counts["AI bait requests"],
              "Spider flags": counts["spider flags"],
              "Fake keys used": counts["fake keys used"],
+             "Of those, from an address never handed the key": counts["fake keys carried"],
              "Requests from visitors reported by two witnesses": counts["reported visitors seen"],
              "Errors reaching the real site": counts["upstream errors"]},
             "Nothing, unless a number surprises you. If the busiest ordinary addresses come close to the "
@@ -750,7 +809,7 @@ def cmd_check(args):
     if status is None:
         sys.exit(f"cannot reach the real site at {cfg['upstream']}")
     print(f"real site {cfg['upstream']} answered {status} for /")
-    for path in cfg["bait"]["paths"] + ([cfg["bait"]["api"]] if cfg["bait"]["api"] else []) + cfg["bait"]["ai"]:
+    for path in cfg["bait"]["paths"] + ([cfg["bait"]["api"]] if cfg["bait"]["api"] else []) + ai_paths(cfg):
         status, _ = up.status_of(path)
         print(f"bait {path:14} " + ("ok: the real site has nothing there" if status in (404, 410) else
                                     f"WILL NOT BE USED: the real site answered {status}"))
