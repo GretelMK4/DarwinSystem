@@ -58,6 +58,14 @@ on (wrap_relay / receive_relay), so a receiver knows which peer handed it a
 message. The Hercules signature inside is still checked: a peer can pass on
 only what a Hercules really signed.
 
+Sightings. A peer that keeps decoys of its own (the tripwire kit and its decoy
+ports) can also tell Judith which ADDRESSES touched them (wrap_sighting /
+receive_sighting), signed with the peer's key. A sighting is one witness for
+every visitor on that address, on the same terms as the Spider's own: it seals
+nobody alone, it expires with the corroboration window, and a peer can name only
+so many addresses an hour. Only a receiver that takes intel (Judith) accepts
+sightings, and only from an approved peer.
+
 What this does not do
   - It does not encrypt. Run it over TLS if the contents matter.
   - It does not survive two stolen Hercules keys at the default quorums: two
@@ -67,6 +75,9 @@ What this does not do
     different hosts, different keys, different operators if possible.
   - Fake-key ("token") reports are accepted from a single sender. A real
     deployment must make sure a token can never collide with a genuine key.
+  - A peer's sighting is a witness, so a stolen peer key together with ONE
+    stolen Hercules key can get visitors sealed (as two Hercules keys can).
+    Set the policy's peer_sightings to false to refuse sightings.
 """
 import collections
 import hashlib
@@ -80,6 +91,7 @@ MAX_GAP = 50                      # a jump in the numbering larger than this is 
                                   # that many lost messages
 MAX_TOKENS = 100_000              # fake keys remembered
 MAX_PER_MESSAGE = 500             # identities or fake keys read from one message
+MAX_SIGHTINGS = 50                # addresses read from one sighting
 
 
 def _canonical(env) -> bytes:
@@ -96,6 +108,18 @@ def wrap_relay(name, secret, env, now) -> dict:
     body = json.dumps({"relay": name, "ts": float(now), "digest": digest(env)}, sort_keys=True,
                       separators=(",", ":")).encode()
     return {"relay": name, "ts": float(now), "env": env, "sig": ed25519.sign(secret, body).hex()}
+
+
+def _sighting_body(name, ts, addresses) -> bytes:
+    return json.dumps({"sighting": name, "ts": float(ts), "addresses": addresses}, sort_keys=True,
+                      separators=(",", ":")).encode()
+
+
+def wrap_sighting(name, secret, addresses, now) -> dict:
+    """A peer telling Judith which addresses touched its own decoys: {"sighting", "ts", "addresses", "sig"}."""
+    addresses = sorted({str(a) for a in addresses})[:MAX_SIGHTINGS]
+    return {"sighting": name, "ts": float(now), "addresses": addresses,
+            "sig": ed25519.sign(secret, _sighting_body(name, now, addresses)).hex()}
 
 
 class Sender:
@@ -151,6 +175,8 @@ class Policy:
         self.seal_ttl = 3600.0            # an intel seal lasts this long
         self.lockdown_ttl = 1800.0
         self.sender_identity_cap = 200    # visitors one sender may name per hour
+        self.peer_sightings = True        # a peer's sighting of an address counts as one witness
+        self.peer_address_cap = 200       # addresses one peer may name per hour
         self.shared_rule = True           # intel alone never seals on a shared address
         for k, v in over.items():
             if not hasattr(self, k):
@@ -182,7 +208,10 @@ class Receiver:
         self._on_action, self._on_flag = on_action, on_flag
         self._is_shared = is_shared or (lambda address: False)
         self._based = set()                               # (sender, stream) whose numbering has a starting point
-        self._local_addr = {}                             # address -> when this receiver itself saw it misbehave
+        self._addr = collections.defaultdict(dict)        # address -> {witness: time}: seen misbehaving by this
+                                                          # receiver itself ("local:...") or by a peer ("peer:...")
+        self._peer_named = collections.defaultdict(collections.deque)   # peer -> times it named an address
+        self._sightings = {}                              # signature of a sighting already read -> its time
         self._seen = {}                                   # (sender, stream, seq) -> (digest, message time, signature)
         self._high = collections.defaultdict(int)         # (sender, stream) -> highest number seen
         self._missing = {}                                # (sender, stream, seq) -> time first noticed missing
@@ -337,9 +366,6 @@ class Receiver:
                 break
             named.append(now)
             self._ident[ident][sender] = now
-            seen_here = self._local_addr.get(ident.split("|", 1)[0])
-            if seen_here is not None and now - seen_here <= p.corroboration_window:
-                self._ident[ident]["local:" + self.name] = seen_here
             self._decide_identity(ident, now)
 
     def receive_relay(self, wrapper, now):
@@ -363,6 +389,53 @@ class Receiver:
             return self._reject("bad relay signature")
         return self.receive(env, now, relayed_by=name)
 
+    def receive_sighting(self, wrapper, now):
+        """Take a peer's word that these addresses touched its decoys (see wrap_sighting). Each address
+        gains the witness "peer:<name>" for the corroboration window, counted for every visitor identity
+        on that address that has been or is later reported."""
+        p = self.policy
+        try:
+            name, ts, addresses = wrapper["sighting"], float(wrapper["ts"]), wrapper["addresses"]
+            sig = bytes.fromhex(wrapper["sig"])
+            if not (isinstance(name, str) and isinstance(addresses, list) and 0 < len(addresses) <= MAX_SIGHTINGS
+                    and all(isinstance(a, str) and 0 < len(a) <= 64 and "|" not in a for a in addresses)):
+                raise ValueError
+        except (KeyError, TypeError, ValueError):
+            return self._reject("malformed sighting")
+        if not p.peer_sightings or "intel" not in self.streams:
+            return self._reject("sightings not taken")
+        key = self._peers.get(name)
+        if key is None:
+            return self._reject("sighting peer not approved")
+        if abs(now - ts) > p.max_age:
+            return self._reject("stale sighting")
+        if sig in self._sightings:
+            return "duplicate"
+        if not ed25519.verify(key, _sighting_body(name, ts, addresses), sig):
+            return self._reject("bad sighting signature")
+        self._sightings[sig] = ts
+        named = self._peer_named[name]
+        while named and now - named[0] > 3600.0:
+            named.popleft()
+        for address in addresses:
+            if len(named) >= p.peer_address_cap:
+                self._flag(now, "over_cap", name,
+                           f"named more than {p.peer_address_cap} addresses in an hour; the rest are ignored")
+                break
+            named.append(now)
+            self._witness_address(address, "peer:" + name, min(now, ts), now)
+        return "accepted"
+
+    def _witness_address(self, address, witness, seen, now):
+        self._addr[address][witness] = seen
+        for ident in [i for i in self._ident if i.split("|", 1)[0] == address]:
+            self._decide_identity(ident, now)
+
+    def _reports(self, ident) -> dict:
+        """Everything said about a visitor: reports that name it, and witnesses of its address."""
+        on_address = self._addr.get(ident.split("|", 1)[0])
+        return dict(on_address, **self._ident[ident]) if on_address else self._ident[ident]
+
     def local_evidence(self, identity, now):
         """
         The receiver saw this visitor do something suspicious ITSELF (not enough to seal on its own).
@@ -376,9 +449,7 @@ class Receiver:
         """The same, when the receiver only knows the ADDRESS that misbehaved (the Spider's ledger is per
         address). It counts for every visitor identity on that address that a Hercules has reported or
         reports within the corroboration window."""
-        self._local_addr[address] = now
-        for ident in [i for i in self._ident if i.split("|", 1)[0] == address]:
-            self.local_evidence(ident, now)
+        self._witness_address(address, "local:" + self.name, now, now)
 
     # ---------- deciding ----------
 
@@ -388,7 +459,7 @@ class Receiver:
 
     def _decide_identity(self, ident, now):
         p = self.policy
-        support = self._support(self._ident[ident], now)
+        support = self._support(self._reports(ident), now)
         address = ident.split("|", 1)[0]
         if p.shared_rule and self._is_shared(address):
             if ident not in self.watch:
@@ -419,7 +490,7 @@ class Receiver:
             self.lockdown_until = now
             self._act(now, "lockdown withdrawn (support came from a distrusted sender)", "all", [])
         for ident in [i for i, until in self.sealed.items() if until > now]:
-            if len(self._support(self._ident[ident], now)) < self.policy.seal_quorum:
+            if len(self._support(self._reports(ident), now)) < self.policy.seal_quorum:
                 self.sealed[ident] = now
                 self._act(now, "seal withdrawn (support came from a distrusted sender)", ident, [])
 
@@ -463,8 +534,13 @@ class Receiver:
             del self._ident[ident]
             self.watch.discard(ident)
             self.sealed.pop(ident, None)
-        for address in [a for a, t in self._local_addr.items() if now - t > p.corroboration_window]:
-            del self._local_addr[address]
+        for address, seen in list(self._addr.items()):
+            for witness in [w for w, t in seen.items() if now - t > p.corroboration_window]:
+                del seen[witness]
+            if not seen:
+                del self._addr[address]
+        for sig in [s for s, ts in self._sightings.items() if now - ts > 2 * p.max_age]:
+            del self._sightings[sig]
 
     def is_sealed(self, identity, now) -> bool:
         return self.sealed.get(identity, 0) > now

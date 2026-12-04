@@ -346,3 +346,64 @@ def test_a_receiver_that_starts_late_does_not_cry_wolf():
     r.receive(h.heartbeat(62), 62)
     r.tick(120)
     assert [f["flag"] for f in r.flags] == ["gap"]
+
+
+def test_a_touch_on_the_kits_decoy_port_is_a_witness_for_judith(tmp_path):
+    """One Hercules names a visitor; the same address touches the kit's decoy port; Judith seals it."""
+    import socket
+    site = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Site)
+    threading.Thread(target=site.serve_forever, daemon=True).start()
+    h1 = comms.Sender("hercules-1")
+    senders = {"hercules-1": h1.public_key}
+    jdir, kdir, docs = tmp_path / "judith", tmp_path / "kit", tmp_path / "docs"
+    for d in (jdir, kdir, docs):
+        d.mkdir()
+    keys = {"judith": comms_net.public_hex(str(jdir)), "kit": comms_net.public_hex(str(kdir))}
+
+    jcfg = frontdoor.default_config(f"http://127.0.0.1:{site.server_address[1]}", "judith", port=0)
+    jcfg["alerts"]["console"] = False
+    jcfg["comms"] = {"listen": {"port": 0}, "senders": senders,
+                     "peers": {"kit": {"url": "http://127.0.0.1:9", "public_key": keys["kit"]}}}
+    j_catch = Catch()
+    door = frontdoor.FrontDoor(jcfg, str(jdir), alerts.Alerter("judith", [j_catch], background=False))
+    door.start(spider_thread=False)
+
+    kcfg = default_config("kit", [str(docs)], http_port=None, tcp_ports=[0])
+    kcfg["alerts"]["console"] = False
+    kcfg["comms"] = {"listen": {"port": 0}, "senders": senders,
+                     "peers": {"judith": {"url": f"http://127.0.0.1:{door.node.port}", "public_key": keys["judith"]}}}
+    (kdir / "config.json").write_text(json.dumps(kcfg))
+    kit = Kit(str(kdir), load_config(str(kdir)), alerts.Alerter("kit", [Catch()], background=False))
+    kit.start()
+    try:
+        ident = "127.0.0.1|bot/1.0"
+        post(door.node.port, comms_net.PATH_MESSAGE, h1.intel(time.time(), [ident]))
+        get(door.port, "/")
+        assert "reported_visitor" not in j_catch.kinds()                   # one Hercules: watched only
+        for _ in range(3):                                                 # three touches, one message
+            socket.create_connection(("127.0.0.1", kit.decoy.ports["tcp"][0]), timeout=3).close()
+        assert wait(lambda: door.node.is_sealed(ident))
+        assert wait(lambda: kit.node.courier.sent == 1) and not kit.node.report_sighting("127.0.0.1")
+        seal = [a for a in door.node.receiver.actions if a["action"] == "seal"][0]
+        assert seal["support"] == ["hercules-1", "peer:kit"]
+        get(door.port, "/")
+        assert "reported_visitor" in j_catch.kinds()
+    finally:
+        door.stop()
+        kit.stop()
+        site.shutdown()
+        ts.SEED_SECRET = ""
+
+
+def test_sightings_are_not_sent_when_switched_off_or_from_ignored_addresses(tmp_path):
+    assert comms_net.check_settings({})["share_sightings"] is True
+    with pytest.raises(ValueError):
+        comms_net.check_settings({"share_sightings": "yes"})
+    peers = {"judith": {"url": "http://127.0.0.1:9", "public_key": "00" * 32}}
+    quiet = comms_net.ReceiverNode("kit", None, {"peers": peers, "share_sightings": False})
+    assert not quiet.report_sighting("203.0.113.5")
+    alone = comms_net.ReceiverNode("kit", None, {})                       # no peers: nobody to tell
+    assert not alone.report_sighting("203.0.113.5")
+    node = comms_net.ReceiverNode("kit", None, {"peers": peers})
+    assert node.report_sighting("203.0.113.5") and not node.report_sighting("203.0.113.5")
+    assert node.report_sighting("203.0.113.6")

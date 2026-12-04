@@ -17,7 +17,8 @@ uses the older link (`darwin/intel.py`). Nothing extra needs installing.
 
   1. **Corroboration sets the size of the response.** Nothing happens on one Hercules'
      word. Sealing a visitor needs two witnesses: two Hercules, or one Hercules plus
-     something the receiver saw for itself. A lockdown (Judith) or arming (Venus) needs
+     something the receiver saw for itself, or either of those plus the tripwire kit
+     seeing the same address touch one of its decoy ports. A lockdown (Judith) or arming (Venus) needs
      two different Hercules reporting a sweep. A visitor named by only one Hercules goes
      on a watch list. Hercules sites see different attackers, so differing reports are
      normal; the test is whether a report is corroborated.
@@ -46,7 +47,7 @@ uses the older link (`darwin/intel.py`). Nothing extra needs installing.
 | Two decoy farms report a sweep | tells a person | tells a person and is **armed** for half an hour: one changed decoy file is treated as an attack |
 | A visitor two witnesses reported arrives | tells a person | not applicable |
 | A fake key that a decoy farm handed out is used on the site | tells a person | not applicable |
-| Its own sighting | a Spider flag, deep bait exploration, or a fake key used: one witness | none yet |
+| Its own sighting | a Spider flag, deep bait exploration, a tool called on the AI gateway bait, or a fake key used: one witness | an address touching a decoy port or the decoy sign-in page: sent to Judith, signed, as one witness for every visitor on that address |
 | Passes on to the other | every warning it received directly, wrapped in its own signature | the same |
 | The channel is blocked, lied on or goes quiet | tells a person | tells a person |
 
@@ -191,8 +192,14 @@ What 2 / 2 does not fix:
 - The signature code in `darwin/ed25519.py` matches the standard's examples and the
   `cryptography` package on every case tried, but it has had no outside review, and
   the built-in signer's timing depends on the key.
-- The kit has no sighting of its own to offer as a witness yet, and the demonstration
-  shop is not on this channel.
+- The demonstration shop is not on this channel.
+- The kit's sightings are a witness, so a stolen kit key together with one stolen
+  Hercules key can get visitors reported, as two stolen Hercules keys can. A kit names
+  at most 200 addresses an hour, a sighting counts for ten minutes, and
+  `"policy": {"peer_sightings": false}` on Judith refuses them. On the open internet a
+  kit's decoy ports are touched all day, so with sightings on, any scanner that also
+  visits one decoy farm is reported when it reaches the site. That is accurate, and on
+  a busy address it is frequent.
 - Encryption. Messages are signed, not secret.
 - An attacker who controls the clock of a receiver.
 - Whether several Hercules sites are truly independent. Sites that share a host or an

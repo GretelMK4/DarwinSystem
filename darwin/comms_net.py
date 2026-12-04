@@ -11,7 +11,9 @@ between machines and connects the plants:
     ReceiverNode     Judith's front door, or the tripwire kit acting as Venus.
                      Listens for messages, judges them (comms.Receiver),
                      passes each warning it received directly on to its peers,
-                     and calls back with actions and flags.
+                     and calls back with actions and flags. A node with decoys
+                     of its own (the kit) also tells its peers which addresses
+                     touched them (report_sighting).
 
 One way. A sender POSTs a message and gets "204 No Content" whatever the
 receiver thought of it: accepted, rejected and malformed all look the same, so
@@ -31,7 +33,10 @@ Settings block ("comms") used by the front door and the tripwire kit:
     peers       {"venus-office": {"url": "http://10.0.0.7:8091",
                                   "public_key": "<public key>"}}
                 receivers it relays to and accepts relays from
-    policy      overrides for comms.Policy ({"seal_quorum": 2, ...})
+    policy      overrides for comms.Policy ({"seal_quorum": 2, ...}).
+                "peer_sightings": false refuses peers' sightings of addresses.
+    share_sightings   tell peers which addresses touched this machine's own
+                decoys (default true; only the tripwire kit has any)
 
 Limits, stated plainly
   - Nothing is encrypted. Messages name visitor addresses; carry them over a
@@ -62,7 +67,8 @@ from darwin.httpbase import QuietHandler
 
 KEY_FILE, SEQ_FILE = "comms_key", "comms_seq.json"
 MAX_BODY = 256_000
-PATH_MESSAGE, PATH_RELAY = "/darwin/v1/message", "/darwin/v1/relay"
+PATH_MESSAGE, PATH_RELAY, PATH_SIGHTING = "/darwin/v1/message", "/darwin/v1/relay", "/darwin/v1/sighting"
+SIGHTING_REPEAT = 240.0            # seconds before the same address is reported to peers again
 RATE_PER_ADDRESS = 50.0            # messages a second one address may send (burst of twice that)
 
 
@@ -215,8 +221,10 @@ def check_settings(cfg):
             raise ValueError(f"comms.peers.{name} needs a url starting with http:// or https://")
         comms.Receiver._public(peer.get("public_key"))
     comms.Policy(**(cfg.get("policy") or {}))
+    if not isinstance(cfg.get("share_sightings", True), bool):
+        raise ValueError("comms.share_sightings must be true or false")
     return dict(cfg, listen=listen, senders=senders, peers=peers, allow_from=cfg.get("allow_from") or [],
-                policy=cfg.get("policy") or {})
+                policy=cfg.get("policy") or {}, share_sightings=cfg.get("share_sightings", True))
 
 
 class ReceiverNode:
@@ -238,6 +246,7 @@ class ReceiverNode:
         self.courier = Courier()
         self.refused = 0                       # connections turned away (address not allowed, too fast, too big)
         self._rate = {}                        # address -> (tokens, time)
+        self._sighted = {}                     # address -> when it was last reported to the peers
         self._server = None
         self._stop = threading.Event()
         self.port = None
@@ -263,6 +272,21 @@ class ReceiverNode:
     def local_evidence_address(self, address):
         with self.lock:
             self.receiver.local_evidence_address(address, self.clock())
+
+    def report_sighting(self, address) -> bool:
+        """Tell the peers that this address touched one of this machine's own decoys. The same address
+        is not repeated more often than every SIGHTING_REPEAT seconds. True if a message was queued."""
+        if not (self.cfg["share_sightings"] and self.peer_urls):
+            return False
+        now = self.clock()
+        with self.lock:
+            if now - self._sighted.get(address, float("-inf")) < SIGHTING_REPEAT:
+                return False
+            if len(self._sighted) > 10_000:
+                self._sighted.clear()
+            self._sighted[address] = now
+        self.courier.post(self.peer_urls, PATH_SIGHTING, comms.wrap_sighting(self.name, self.secret, [address], now))
+        return True
 
     # -- the network side --
 
@@ -294,6 +318,8 @@ class ReceiverNode:
             now = self.clock()
             if path == PATH_RELAY:
                 return self.receiver.receive_relay(message, now)
+            if path == PATH_SIGHTING:
+                return self.receiver.receive_sighting(message, now)
             verdict = self.receiver.receive(message, now)
             out = self.receiver.relay_out()
         for env in out:                                   # pass on what arrived directly, signed as ours
@@ -321,7 +347,7 @@ class ReceiverNode:
                     length = int(self.headers.get("Content-Length", ""))
                 except ValueError:
                     length = -1
-                if (self.path not in (PATH_MESSAGE, PATH_RELAY) or not 0 < length <= MAX_BODY
+                if (self.path not in (PATH_MESSAGE, PATH_RELAY, PATH_SIGHTING) or not 0 < length <= MAX_BODY
                         or not node._allowed(address) or not node._within_rate(address)):
                     node.refused += 1
                     self.close_connection = True
@@ -386,7 +412,7 @@ FLAG_TEXT = {
     "jump": ("high", "A decoy site's message numbers jumped",
              "Either that Hercules was restarted and lost its place, or someone else is signing messages with "
              "its key. If nobody restarted it, treat its key as stolen: replace the Hercules and its key."),
-    "over_cap": ("medium", "A decoy site named more visitors than it is allowed to",
+    "over_cap": ("medium", "A decoy site or peer named more visitors than it is allowed to",
                  "The extra names were ignored. A sweep by a very large swarm can do this honestly; so can a "
                  "stolen key trying to get many visitors flagged."),
 }

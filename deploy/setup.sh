@@ -214,6 +214,7 @@ check "the pretend website answers on port 80"               sh -c 'curl -fsS ht
 check "a catalogue page comes through the front door"        sh -c 'curl -fsS http://127.0.0.1/catalog/item-7.html | grep -q "Part number"'
 check "a missing page is still a 404"                        sh -c '[ "$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1/no-such-page)" = 404 ]'
 check "Judith answers the bait path /backup/"                sh -c 'curl -fsS http://127.0.0.1/backup/ | grep -q "Index of /backup/"'
+check "Judith answers the AI gateway bait at /api/mcp"       sh -c 'curl -fsS http://127.0.0.1/api/mcp | grep -q "gateway-admin"'
 check "Hercules farm 1 answers on 8080"                      curl -fsS -m 8 -o /dev/null http://127.0.0.1:8080/
 check "Hercules farm 2 answers on 8888"                      curl -fsS -m 8 -o /dev/null http://127.0.0.1:8888/
 check "the kit's decoy sign-in page answers on 8000"         sh -c 'curl -fsS http://127.0.0.1:8000/login | grep -q "Ostrelby Staff Portal"'

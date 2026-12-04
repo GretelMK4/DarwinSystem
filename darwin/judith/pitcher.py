@@ -221,10 +221,21 @@ def maze_file(path: str) -> str:
 
 # ---------- Layer 3: fake API ----------
 
+KEY_PREFIXES = ("sk_live_", "sk-gw-")     # how the bait dresses a fake key; the table holds the part after
+
+
+def bare_key(key: str) -> str:
+    """A key as the table of fake keys holds it: without the prefix the bait showed it with."""
+    for prefix in KEY_PREFIXES:
+        if key.startswith(prefix):
+            return key[len(prefix):]
+    return key
+
+
 def key_from(headers) -> str:
     auth = headers.get("Authorization", "")
     key = auth[7:].strip() if auth.lower().startswith("bearer ") else headers.get("X-Api-Key", "").strip()
-    return key[8:] if key.startswith("sk_live_") else key
+    return bare_key(key)
 
 
 def api(path: str, query: dict, headers, client: str):
