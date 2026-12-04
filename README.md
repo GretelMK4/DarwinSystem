@@ -63,7 +63,7 @@ Be clear about this before you rely on anything here.
 | The Spider (`darwin/judith/spider.py`) | Working first version of the phase 2 watcher, on by default: it flags for people and Judith silently seals the flagged address for six hours (`SPIDER=alert` to flag only): per-address ledger with owner-set rules, a site-wide rule for swarms spread over many addresses, gentler handling of addresses listed as shared, fingerprints of Darwin's own files |
 | Signed intel (`darwin/intel.py`) | Working: HMAC-SHA256 envelopes with replay protection; optional per-plant keys, messages addressed to one receiver, reports that expire and can need two plants to agree, fake keys a receiver can check |
 | **Tripwire kit** (`darwin/tripwire/`, `darwin/alerts.py`) | Working, installable: decoy files, a decoy sign-in server, alerts by email or webhook. Tested on Linux in a simulated trial only. [Guide](docs/TRIPWIRE.md) |
-| **Judith's front door** (`darwin/judith/frontdoor.py`) | Working: a pass-through proxy for an existing website with bait paths, optional AI gateway bait (a fake model gateway and MCP endpoint that hand out fake keys), the Spider in alert-only mode, alerts and a daily summary. Tested against a simulated site only. [Guide](docs/FRONTDOOR.md) |
+| **Judith's front door** (`darwin/judith/frontdoor.py`) | Working: a pass-through proxy for an existing website with bait paths, optional AI gateway bait (a fake model gateway and MCP endpoint that hand out fake keys), a trail of every fake key (who was handed it, and where it was next used), the Spider in alert-only mode, alerts and a daily summary. Tested against a simulated site only. [Guide](docs/FRONTDOOR.md) |
 | **Protected communication, phase 3** (`darwin/comms.py`, `darwin/comms_net.py`, `darwin/sigs.py`, `darwin/ed25519.py`, `darwin/slhdsa.py`) | Working between processes on one machine: a key pair per Hercules, two signatures on every message (Ed25519 and the hash-based, quantum-resistant SLH-DSA; both required), heartbeats, two-witness rule, signed relays between Judith's front door and the tripwire kit, and the kit's decoy-port touches counted as a witness. Never run across a real network. [Design and results](docs/PHASE3.md) |
 | Test server (`deploy/`) | One script that sets the whole system up on a small rented Ubuntu server, and a report tool. Tested in a container; not yet run on a real server. [Guide](docs/TESTSERVER.md) |
 | Hercules runner (`darwin/hercules/run.py`) | Working: runs a decoy farm on its own and reports to its receivers over the phase 3 channel |
@@ -124,7 +124,7 @@ a time.
 
 ```
 darwin/
-  judith/      pitcher.py, shop.py, spider.py, frontdoor.py, dashboard.html
+  judith/      pitcher.py, shop.py, spider.py, frontdoor.py, aibait.py, trail.py, dashboard.html
   hercules/    honeyfarm.py, run.py
   venus/       flytrap_model.py, decoy_apps_model.py   (models only)
   tripwire/    files.py, decoy.py, kit.py   (the installable kit)

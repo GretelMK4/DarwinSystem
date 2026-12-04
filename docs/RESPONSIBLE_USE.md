@@ -66,6 +66,9 @@ If you run Darwin on real traffic:
 - Share intel only about what touched a decoy with no legitimate use. Before sharing
   identities outside your own organization, get legal advice.
 - Set `TRAP_LOG=` (empty) to turn the pitcher's request log off.
+- Judith's front door keeps a trail of the fake keys it serves (`trail.jsonl`): the
+  address and browser string of each visitor that was handed one or used one, with a
+  fingerprint of the key. It is a log like the others and falls under the same rules.
 
 This charter is not legal advice. Rules on deception, logging and computer misuse differ
 between countries; check the ones that apply to you.

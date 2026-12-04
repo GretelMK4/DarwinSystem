@@ -108,6 +108,54 @@ def kinds(records):
     return collections.Counter(f"{r.get('severity', '?'):8} {r.get('kind', '?')}" for r in records)
 
 
+def bait_kind():
+    """A function that says whether a path is Judith's bait ("ai", "bait" or None), from the list the front
+    door leaves in bait.json when it starts. None if there is no such list yet."""
+    try:
+        with open(os.path.join(STATE, "frontdoor", "bait.json"), encoding="utf-8") as f:
+            listed = json.load(f)
+        paths, api, ai = list(listed.get("paths") or []), listed.get("api"), set(listed.get("ai") or [])
+    except (OSError, ValueError, AttributeError, TypeError):
+        return None
+
+    def kind(path):
+        if path in ai or path.rstrip("/") in ai:
+            return "ai"
+        if api and (path == api.rstrip("/") or path.startswith(api)):
+            return "bait"
+        for p in paths:
+            if path == p or path == p.rstrip("/") or (p.endswith("/") and path.startswith(p)):
+                return "bait"
+        return None
+    return kind
+
+
+def trail_section(since, bait, bait_addresses):
+    """Fake keys handed out and where they turned up, from the front door's trail.jsonl."""
+    rows = [r for r in jsonl(os.path.join(STATE, "frontdoor", "trail.jsonl"), since) if r.get("address") and not own(r["address"])]
+    handed = [r for r in rows if r.get("event") == "handed"]
+    used = [r for r in rows if r.get("event") == "used"]
+    carried = [r for r in used if r.get("carried")]
+    back = {r["address"] for r in used if isinstance(r.get("after"), (int, float)) and r["after"] >= 3600}
+    out = ["", "The trail: fake keys handed out, and where they turned up"]
+    if bait is None:
+        out.append("    requests to bait paths: not known yet (update Darwin and restart the front door)")
+    else:
+        out.append(f"    requests to bait paths: {sum(bait.values())} from {len(bait_addresses['all'])} addresses "
+                   f"(AI gateway bait: {bait['ai']} from {len(bait_addresses['ai'])})")
+    out.append(f"    keys handed out: {sum(len(r.get('keys', [])) for r in handed)} to "
+               f"{len({r['address'] for r in handed})} addresses")
+    out.append(f"    keys used: {len(used)} uses of {len({r.get('key') for r in used})} keys by "
+               f"{len({r['address'] for r in used})} addresses")
+    out.append(f"    addresses that came back with a key an hour or more after getting it: {len(back)}")
+    out.append(f"    keys used from an address that was never handed them: {len(carried)}")
+    for r in carried[-10:]:
+        when = time.strftime("%Y-%m-%d %H:%M", time.gmtime(r.get("t", 0)))
+        out.append(f"        {when}  key {str(r.get('key', ''))[:8]}  handed to {', '.join(r.get('handed_to') or ['?'])}  "
+                   f"used from {r['address']}  on {str(r.get('path', ''))[:40]}")
+    return out
+
+
 def main(hours=24.0, full=False):
     since = time.time() - hours * 3600
     out = [f"Darwin test server report: last {hours:g} hours, written {time.strftime('%Y-%m-%d %H:%M %Z')}", ""]
@@ -123,6 +171,8 @@ def main(hours=24.0, full=False):
     # the pretend website, as nginx saw it
     hits, addresses, paths, agents, statuses = 0, collections.Counter(), collections.Counter(), collections.Counter(), collections.Counter()
     own_hits = 0
+    is_bait = bait_kind()
+    bait, bait_addresses = (collections.Counter() if is_bait else None), {"all": set(), "ai": set()}
     try:
         for line in log_lines(ACCESS_LOG, since):
             m = LINE.match(line)
@@ -139,6 +189,12 @@ def main(hours=24.0, full=False):
             paths[m.group(4).split("?")[0][:80]] += 1
             agents[m.group(6)[:80] or "(none)"] += 1
             statuses[m.group(5)] += 1
+            kind = is_bait(m.group(4).split("?")[0]) if is_bait else None
+            if kind:
+                bait[kind] += 1
+                bait_addresses["all"].add(m.group(1))
+                if kind == "ai":
+                    bait_addresses["ai"].add(m.group(1))
     except OSError:
         out += ["", f"(cannot read {ACCESS_LOG})"]
     out += ["", f"Pretend website (port 80): {hits} requests from {len(addresses)} addresses",
@@ -211,6 +267,8 @@ def main(hours=24.0, full=False):
     repeat = sorted((a, p) for a, p in places.items() if len(p) > 1)
     out += ["", f"Addresses seen in more than one place: {len(repeat)}"] + \
            ([f"    {a}: {', '.join(p)}" for a, p in repeat[:12]] or ["    (none)"])
+
+    out += trail_section(since, bait, bait_addresses)
 
     channel = [r for r in door + kit if r.get("kind", "").startswith(("comms_", "sweep_", "reported_", "visitor_reported"))]
     out += ["", f"The channel between the plants: {len(channel)} entries"] + top(kinds(channel), 12)

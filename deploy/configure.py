@@ -15,7 +15,9 @@ Existing settings files are left alone unless --force is given, so your own edit
 (an alert email address, a changed limit) survive a second run. Two things are
 changed in an existing file. A setting that did not exist when the file was written
 is added (the front door's AI gateway bait); one you have already chosen is never
-changed. And the public keys of this server's own plants are brought up to date,
+changed. A list of AI bait paths that is exactly the list an earlier version of this
+script wrote is not a choice either, and becomes "all", so that bait added since
+reaches the server. And the public keys of this server's own plants are brought up to date,
 because they are not a choice: they follow from each plant's key file, and they
 became longer when the channel began signing every message twice.
 
@@ -29,13 +31,15 @@ import sys
 
 from darwin import comms_net
 from darwin.hercules import run as hercules_run
-from darwin.judith import aibait, frontdoor
+from darwin.judith import frontdoor
 from darwin.tripwire import kit as tripwire_kit
 
 FRONTDOOR_PORT, SITE_PORT = 18080, 18000
 CHANNEL = {"frontdoor": 8091, "tripwire": 8092}
 FARMS = {"hercules-1": 8080, "hercules-2": 8888}
 KIT_HTTP, KIT_TCP = 8000, [2222, 3389, 5900]
+AI_BAIT_FIRST = ["/api/mcp", "/mcp", "/v1/models", "/v1/chat/completions", "/v1/keys",
+                 "/health/liveliness", "/health/readiness"]       # what this script wrote before "all" existed
 PUBLIC_PORTS = [80, 8080, 8081, 8888, 8889, KIT_HTTP] + KIT_TCP
 
 
@@ -85,12 +89,12 @@ def main(state, share, force=False):
 
     door = frontdoor.default_config(local % SITE_PORT, "test-site", port=FRONTDOOR_PORT)
     door["trusted_proxies"] = ["127.0.0.1"]
-    door["bait"]["ai"] = list(aibait.PATHS)
+    door["bait"]["ai"] = "all"
 
     def bring_door_up_to_date(kept):
         changed = current_keys(kept)
-        if "ai" not in kept.setdefault("bait", {}):
-            kept["bait"]["ai"], changed = list(aibait.PATHS), True
+        if kept.setdefault("bait", {}).get("ai", AI_BAIT_FIRST) == AI_BAIT_FIRST:
+            kept["bait"]["ai"], changed = "all", True
         return changed
 
     door["comms"] = {"listen": {"host": "127.0.0.1", "port": CHANNEL["frontdoor"]}, "senders": senders,

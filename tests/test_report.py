@@ -155,3 +155,40 @@ def test_the_servers_own_checks_are_not_counted_as_visitors(report, tmp_path, ca
     assert "Addresses seen in more than one place: 1" in out
     assert "203.0.113.5: the pretend website, the tripwire kit" in out
     assert "127.0.0.1" not in out
+
+
+def test_the_trail_section_counts_bait_keys_and_keys_that_travelled(report, tmp_path, capsys):
+    now = time.time()
+    door = tmp_path / "state" / "frontdoor"
+    (door / "bait.json").write_text(json.dumps({"paths": ["/backup/", "/.env"], "api": None,
+                                                "ai": ["/api/mcp", "/mcp", "/v1/usage"]}))
+    with open(tmp_path / "access.log", "w") as f:
+        f.write(access_line("203.0.113.5", now - 7200, "/api/mcp"))
+        f.write(access_line("203.0.113.5", now - 7100, "/mcp/"))
+        f.write(access_line("203.0.113.6", now - 600, "/backup/keys/a.json"))
+        f.write(access_line("203.0.113.6", now - 500, "/catalog/"))
+        f.write(access_line("198.51.100.20", now - 60, "/v1/usage?x=1"))
+        f.write(access_line("127.0.0.1", now - 60, "/api/mcp"))
+    write_jsonl(door / "trail.jsonl", [
+        {"t": now - 7200, "event": "handed", "address": "203.0.113.5", "where": "create_api_key", "keys": ["aaaaaaaaaaaaaaaa"]},
+        {"t": now - 600, "event": "handed", "address": "203.0.113.6", "where": "/backup/keys/a.json", "keys": ["bbbb", "cccc"]},
+        {"t": now - 60, "event": "handed", "address": "127.0.0.1", "where": "/.env", "keys": ["dddd"]},
+        {"t": now - 300, "event": "used", "address": "203.0.113.5", "key": "aaaaaaaaaaaaaaaa", "path": "/v1/usage",
+         "carried": False, "handed_to": ["203.0.113.5"], "after": 6900},
+        {"t": now - 60, "event": "used", "address": "198.51.100.20", "key": "aaaaaaaaaaaaaaaa", "path": "/v1/usage",
+         "carried": True, "handed_to": ["203.0.113.5"], "after": None},
+        {"t": now - 30, "event": "used", "address": "127.0.0.1", "key": "dddd", "path": "/", "carried": False, "after": 30}])
+    out = run(report, capsys, 24.0, True)
+    assert "requests to bait paths: 4 from 3 addresses (AI gateway bait: 3 from 2)" in out
+    assert "keys handed out: 3 to 2 addresses" in out
+    assert "keys used: 2 uses of 1 keys by 2 addresses" in out
+    assert "came back with a key an hour or more after getting it: 1" in out
+    assert "never handed them: 1" in out
+    assert "key aaaaaaaa  handed to 203.0.113.5  used from 198.51.100.20  on /v1/usage" in out
+    hidden = run(report, capsys)
+    assert "handed to 203.0.113.x  used from 198.51.100.x" in hidden
+
+
+def test_the_trail_section_says_so_when_the_front_door_is_not_yet_updated(report, capsys):
+    out = run(report, capsys)
+    assert "requests to bait paths: not known yet" in out and "keys handed out: 0 to 0 addresses" in out

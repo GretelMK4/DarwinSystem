@@ -27,7 +27,7 @@ def test_a_new_server_gets_settings_every_part_accepts(server):
     _, state, _ = server
     door = frontdoor.load_config(str(state / "frontdoor"))
     kit = tripwire_kit.load_config(str(state / "tripwire"))
-    assert door["bait"]["ai"] == aibait.PATHS
+    assert door["bait"]["ai"] == "all" and frontdoor.ai_paths(door) == aibait.PATHS
     for name in ("hercules-1", "hercules-2"):
         key = comms_net.public_hex(str(state / name))
         assert len(key) == 192 and door["comms"]["senders"][name] == kit["comms"]["senders"][name] == key
@@ -62,7 +62,7 @@ def test_an_older_servers_settings_are_brought_up_to_date_and_its_own_edits_kept
         assert cfg["alerts"]["cooldown_seconds"] == 77
         assert cfg["comms"]["senders"]["hercules-1"] == comms_net.public_hex(str(state / "hercules-1"))
         assert cfg["comms"]["senders"]["a-farm-on-another-machine"] == "ef" * 96     # not ours: left alone
-    assert door["bait"]["ai"] == aibait.PATHS
+    assert door["bait"]["ai"] == "all"
     assert kit["comms"]["peers"]["frontdoor"]["public_key"] == comms_net.public_hex(str(state / "frontdoor"))
 
     configure.main(str(state), str(share))                          # and a third run changes nothing
@@ -77,3 +77,35 @@ def test_ai_bait_the_owner_switched_off_stays_off(server):
     path.write_text(json.dumps(cfg))
     configure.main(str(state), str(share))
     assert frontdoor.load_config(str(state / "frontdoor"))["bait"]["ai"] == []
+
+
+def test_the_first_ai_bait_list_becomes_all_and_an_owners_own_list_is_kept(server):
+    """Servers set up when the AI bait was new hold its first seven paths as a list. That list was this
+    script's choice, so it becomes "all" and later bait reaches the server. Any other list is the owner's."""
+    configure, state, share = server
+    path = state / "frontdoor" / "config.json"
+    cfg = json.loads(path.read_text())
+    cfg["bait"]["ai"] = list(configure.AI_BAIT_FIRST)
+    path.write_text(json.dumps(cfg))
+    configure.main(str(state), str(share))
+    assert json.loads(path.read_text())["bait"]["ai"] == "all"
+    assert set(configure.AI_BAIT_FIRST) < set(aibait.PATHS)
+
+    cfg["bait"]["ai"] = ["/api/mcp", "/mcp"]
+    path.write_text(json.dumps(cfg))
+    configure.main(str(state), str(share))
+    assert json.loads(path.read_text())["bait"]["ai"] == ["/api/mcp", "/mcp"]
+
+
+def test_the_pretend_site_points_snoopers_at_the_bait_and_tells_browsers_nothing(tmp_path):
+    spec = importlib.util.spec_from_file_location("darwin_make_site", os.path.join(HERE, "..", "deploy", "make_site.py"))
+    make_site = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(make_site)
+    make_site.main(str(tmp_path), items=3)
+    robots = (tmp_path / "robots.txt").read_text()
+    assert robots.startswith("User-agent: *\nDisallow: /\n") and "Disallow: /api/mcp\n" in robots
+    home = (tmp_path / "index.html").read_text()
+    note = home[home.index("<!--"):home.index("-->")]
+    assert "/api/mcp" in note and "/openapi.json" in note
+    assert "/api/mcp" not in home.replace(note, "")                      # only in the comment, never on the page
+    assert "noindex,nofollow" in home

@@ -95,18 +95,33 @@ machine only.
   It is off by default because many real sites have an API.
 - **The AI gateway bait.** `bait.ai` answers a few paths as if an AI gateway had been
   left exposed, which scanners and agents now look for the way they look for `/.env`:
-  `/health/liveliness` and `/health/readiness`, `/v1/models`, `/v1/keys`,
-  `/v1/chat/completions`, and an MCP endpoint (the protocol AI agents use to call
-  tools) at `/api/mcp` and `/mcp`. The MCP tools hand out fake keys, fake usage figures
-  and fake logs, a page at a time, for as long as the caller keeps asking. No model is
-  behind any of it and no prompt is ever answered or kept; the gateway, its model names
-  and its key prefix are invented. Looking at these paths is only counted. Calling a
-  tool or sending a key is reported ("working the AI gateway bait"), and a key from it
-  used anywhere on the site is reported like any other fake key. It is off by default.
-  To turn all of it on:
-  `"ai": ["/api/mcp", "/mcp", "/v1/models", "/v1/chat/completions", "/v1/keys", "/health/liveliness", "/health/readiness"]`.
-  List fewer if your site uses some of these paths; one the real site answers is never
-  used.
+  `/health/liveliness` and `/health/readiness`, `/v1/models`, `/openapi.json`,
+  `/v1/keys`, `/v1/usage`, `/v1/chat/completions`, and an MCP endpoint (the protocol AI
+  agents use to call tools) at `/api/mcp` and `/mcp`, with `/sse` pointing to it. The
+  MCP tools hand out fake keys, fake provider credentials, usage figures and logs, a
+  page at a time, for as long as the caller keeps asking, and make a new key on
+  request. No model is behind any of it and no prompt is ever answered or kept; the
+  gateway, its model names, its providers and its key prefixes are invented. Looking at
+  these paths is only counted. Calling a tool or sending a key is reported ("working
+  the AI gateway bait"), and a key from it used anywhere on the site is reported like
+  any other fake key. It is off by default. To turn all of it on: `"ai": "all"`, which
+  also takes in any path a later version adds. Or list the paths you want from
+  `darwin/judith/aibait.py`; one the real site answers is never used. When it is on,
+  the fake `/.env` points to it.
+- **Leaving with something.** The AI bait is built so that a visitor believes what it
+  took is worth keeping. `/v1/usage` says its key is active with most of a budget
+  unspent. `/v1/chat/completions` says the key is only out of requests until the top of
+  the hour, and when to try again. That is a reason to keep the key, hand it on, and
+  come back, and each of those is something the trail can see.
+- **The trail.** Every fake key served and every use of one is written to
+  `trail.jsonl` in the front door's folder: the time, the visitor's address and browser
+  string, where the key was planted, and a fingerprint of the key (never the key). A
+  key handed out before a restart is still recognised after it. When a key is used
+  from an address that was never handed it, the alert says so ("a fake key came back
+  from an address that was never handed it") and names who was. A key made by
+  `create_api_key` is shown to one visitor only, so for those there is no doubt how it
+  got to the second address: it was passed on, or one visitor is using several
+  addresses. The trail cannot tell those two apart.
 
 ## What the trial showed
 

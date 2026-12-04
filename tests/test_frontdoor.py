@@ -3,6 +3,7 @@ import gzip
 import http.client
 import http.server
 import json
+import os
 import threading
 
 import pytest
@@ -429,10 +430,16 @@ def test_the_demo_shop_can_send_spider_flags_to_people(monkeypatch):
 from darwin.judith import aibait  # noqa: E402
 
 
-def rpc(port, method, params=None, ident=1, path="/api/mcp"):
+def rpc(port, method, params=None, ident=1, path="/api/mcp", source=None):
     body = json.dumps({"jsonrpc": "2.0", "id": ident, "method": method, "params": params or {}}).encode()
-    status, _, raw = fetch(port, path, "POST", body, {"Content-Type": "application/json"})
+    status, _, raw = fetch(port, path, "POST", body, {"Content-Type": "application/json"}, source=source)
     return status, json.loads(raw) if raw else None
+
+
+def call(port, tool, arguments=None, source=None):
+    """Call one of the fake MCP server's tools and return what it handed back."""
+    reply = rpc(port, "tools/call", {"name": tool, "arguments": arguments or {}}, source=source)[1]
+    return json.loads(reply["result"]["content"][0]["text"])
 
 
 def test_ai_bait_is_off_unless_asked_for(site):
@@ -460,7 +467,7 @@ def test_ai_bait_looks_like_an_exposed_gateway_and_a_look_is_not_an_alert(site):
         assert card["protocol"] == "mcp" and "list_api_keys" in card["tools"]
         assert rpc(door.port, "initialize")[1]["result"]["serverInfo"]["name"] == "gateway-admin"
         assert [t["name"] for t in rpc(door.port, "tools/list", path="/mcp")[1]["result"]["tools"]] == \
-            ["list_api_keys", "get_usage", "export_logs"]
+            ["list_api_keys", "get_usage", "export_logs", "create_api_key", "get_provider_credentials"]
         assert rpc(door.port, "resources/list")[1]["error"]["code"] == -32601
         assert fetch(door.port, "/v1/chat/completions", "POST", b"{}")[0] == 401
         assert fetch(door.port, "/v1/keys")[0] == 401
@@ -545,3 +552,173 @@ def test_ai_bait_exploring_is_judiths_own_witness(site):
         assert door.node.is_sealed("127.0.0.1|agent/2.0")
     finally:
         door.stop()
+
+
+# ---------- sweeter bait, and the trail of every key ----------
+
+from darwin.judith import trail as trail_mod  # noqa: E402
+
+ALL_AI = {"ai": "all"}
+
+
+def test_all_means_every_ai_bait_path_and_anything_else_is_refused(site):
+    door, _, _ = open_door(site, bait=ALL_AI)
+    try:
+        assert door.bait_ai == aibait.PATHS
+    finally:
+        door.stop()
+    with pytest.raises(frontdoor.ConfigError):
+        open_door(site, bait={"ai": "some"})
+
+
+def test_the_bait_points_a_visitor_from_one_piece_to_the_next(site):
+    door, catch, _ = open_door(site, bait=ALL_AI)
+    try:
+        status, headers, body = fetch(door.port, "/sse")
+        assert status == 200 and dict(headers)["Content-Type"] == "text/event-stream"
+        assert body == b"event: endpoint\ndata: /mcp\n\n"
+        api = json.loads(fetch(door.port, "/openapi.json")[2])
+        assert api["x-admin"]["mcp"] == "/api/mcp" and set(api["paths"]) <= set(aibait.PATHS)
+        assert "create_api_key" in rpc(door.port, "initialize")[1]["result"]["instructions"]
+        env = fetch(door.port, "/.env")[2].decode()
+        assert "LLM_GATEWAY_URL=/v1\n" in env and "LLM_GATEWAY_ADMIN_MCP=/api/mcp\n" in env
+        key = [line.split("=")[1] for line in env.splitlines() if line.startswith("LLM_GATEWAY_KEY=")][0]
+        assert fetch(door.port, "/v1/usage", headers={"Authorization": f"Bearer {key}"})[0] == 200
+        assert "ai_bait_explored" in catch.kinds() and "fake_key_used" in catch.kinds()
+    finally:
+        door.stop()
+    plain, _, _ = open_door(site)                                        # with the AI bait off, /.env says nothing of it
+    try:
+        assert b"LLM_GATEWAY" not in fetch(plain.port, "/.env")[2]
+    finally:
+        plain.stop()
+
+
+def test_a_minted_key_is_the_visitors_own_and_looks_like_it_works(site):
+    door, catch, _ = open_door(site, bait=ALL_AI)
+    try:
+        one = call(door.port, "create_api_key", {"team": "research", "name": "<script>x</script>"})
+        two = call(door.port, "create_api_key")
+        assert one["key"].startswith("sk-gw-") and one["key"] != two["key"]          # never the same key twice
+        assert one["team"] == "research" and one["name"] == "scriptxscript" and two["team"] == "platform"
+        auth = {"Authorization": f"Bearer {one['key']}"}
+        usage = json.loads(fetch(door.port, "/v1/usage", headers=auth)[2])
+        assert usage["status"] == "active" and usage["remaining_usd"] > 1000 and usage["key"] == "..." + one["key"][-4:]
+        assert usage == json.loads(fetch(door.port, "/v1/usage", headers=auth)[2])   # the same answer every time
+        status, headers, body = fetch(door.port, "/v1/chat/completions", "POST", b'{"messages": []}', auth)
+        assert status == 429 and 0 < int(dict(headers)["Retry-After"]) <= 3600 and b"resets at" in body
+        providers = call(door.port, "get_provider_credentials")["providers"]
+        assert all(p["api_key"].startswith("sk-up-") and ".internal" in p["base_url"] for p in providers)
+        assert fetch(door.port, "/v1/usage", headers={"Authorization": f"Bearer {providers[0]['api_key']}"})[0] == 200
+    finally:
+        door.stop()
+
+
+def test_a_visitor_can_mint_only_so_many_keys_an_hour(site, monkeypatch):
+    monkeypatch.setattr(aibait, "MINT_PER_HOUR", 2)
+    aibait._MINTED.clear()
+    door, _, _ = open_door(site, bait=ALL_AI)
+    try:
+        assert "key" in call(door.port, "create_api_key") and "key" in call(door.port, "create_api_key")
+        assert call(door.port, "create_api_key") == {"error": "Key creation quota reached for this hour."}
+        assert "key" in call(door.port, "create_api_key", source="127.0.0.2")       # another visitor's own count
+    finally:
+        door.stop()
+        aibait._MINTED.clear()
+
+
+def test_a_key_used_from_an_address_never_handed_it_is_reported_as_carried(site, tmp_path):
+    door, catch, _ = open_door(site, tmp_path, bait=ALL_AI)
+    try:
+        key = call(door.port, "create_api_key")["key"]                    # handed to 127.0.0.1
+        auth = {"Authorization": f"Bearer {key}"}
+        fetch(door.port, "/v1/usage", headers=auth)
+        assert "fake_key_used" in catch.kinds() and "fake_key_carried" not in catch.kinds()
+        fetch(door.port, "/page/1", headers=auth, source="127.0.0.2")     # and now it arrives from elsewhere
+        carried = [a for a in catch.got if a["kind"] == "fake_key_carried"]
+        assert len(carried) == 1 and carried[0]["severity"] == "high"
+        assert carried[0]["details"]["Source address"] == "127.0.0.2"
+        assert carried[0]["details"]["Key was handed to"] == "127.0.0.1"
+        assert "minted for one visitor" in carried[0]["details"]["Key was planted in"]
+        assert door.counts["fake keys carried"] == 1 and door.counts["fake keys used"] == 2
+
+        shared = call(door.port, "list_api_keys")["keys"][0]["key"]       # a key every visitor is shown
+        call(door.port, "list_api_keys", source="127.0.0.2")
+        fetch(door.port, "/v1/usage", headers={"Authorization": f"Bearer {shared}"}, source="127.0.0.2")
+        assert len([a for a in catch.got if a["kind"] == "fake_key_carried"]) == 1   # it was handed that one itself
+
+        ledger = (tmp_path / "trail.jsonl").read_text()
+        rows = [json.loads(line) for line in ledger.splitlines()]
+        assert key not in ledger and key[6:] not in ledger                # fingerprints, never keys
+        assert [r["event"] for r in rows].count("handed") >= 3
+        last_carried = [r for r in rows if r["event"] == "used" and r["carried"]]
+        assert len(last_carried) == 1 and last_carried[0]["address"] == "127.0.0.2" and last_carried[0]["path"] == "/page/1"
+        assert json.loads((tmp_path / "bait.json").read_text())["ai"] == aibait.PATHS
+    finally:
+        door.stop()
+
+
+def test_keys_handed_out_before_a_restart_are_still_recognised(site, tmp_path):
+    door, _, _ = open_door(site, tmp_path, bait=ALL_AI)
+    key = call(door.port, "create_api_key")["key"]
+    door.stop()
+    with ts.LOCK:
+        ts.HONEYTOKENS.clear()                                            # as after a restart
+    door, catch, _ = open_door(site, tmp_path, bait=ALL_AI)
+    try:
+        auth = {"Authorization": f"Bearer {key}"}
+        assert json.loads(fetch(door.port, "/v1/usage", headers=auth)[2])["status"] == "active"
+        assert "fake_key_used" in catch.kinds()
+        fetch(door.port, "/", headers=auth, source="127.0.0.3")
+        assert "fake_key_carried" in catch.kinds()
+    finally:
+        door.stop()
+
+
+class Tick:
+    def __init__(self):
+        self.t = 1_800_000_000.0
+
+    def __call__(self):
+        self.t += 1
+        return self.t
+
+
+def test_the_trail_reads_rotated_copies_and_keeps_within_its_limits(tmp_path, monkeypatch):
+    path = tmp_path / "trail.jsonl"
+    old = trail_mod.Trail(str(path), Tick())
+    old.handed([("key-one", "/.env")], "203.0.113.1", "bot")
+    os.rename(path, str(path) + ".2")
+    with open(str(path) + ".2", "rb") as f, gzip.open(str(path) + ".2.gz", "wb") as g:
+        g.write(f.read())
+    os.remove(str(path) + ".2")
+    old.handed([("key-two", "/backup/a.json")], "203.0.113.2", "bot")
+    os.rename(path, str(path) + ".1")
+    (tmp_path / "trail.jsonl.notes").write_text("not a rotated copy")
+    path.write_text("this line is not JSON\n")
+
+    trail = trail_mod.Trail(str(path), Tick())
+    assert trail.lookup("key-one") == {"issued_at": "/.env"} and trail.lookup("key-two") and not trail.lookup("key-three")
+    seen = trail.used("key-one", "203.0.113.1", "bot", "/x")
+    assert seen["known"] and not seen["carried"] and seen["after"] is not None
+    assert trail.used("key-one", "198.51.100.9")["carried"]
+    unknown = trail.used("never-handed-out", "198.51.100.9")
+    assert not unknown["known"] and not unknown["carried"]
+
+    monkeypatch.setattr(trail_mod, "MAX_HOLDERS", 3)                      # a key held by many is never "carried"
+    for n in range(5):
+        trail.handed([("popular", "/.env")], f"203.0.113.{10 + n}")
+    assert not trail.used("popular", "198.51.100.9")["carried"]
+    assert trail.handed([("popular", "/.env")], "203.0.113.10") == 0      # the same visitor again: nothing new
+
+    monkeypatch.setattr(trail_mod, "LINES_PER_HOUR", 4)
+    before = len(path.read_text().splitlines())
+    for n in range(10):
+        trail.handed([(f"flood-{n}", "/backup/")], "192.0.2.1")
+    assert len(path.read_text().splitlines()) == before + 4               # the file stops growing; memory does not forget
+    assert trail.lookup("flood-9") and trail.counts["lines not written (per-address limit)"] == 6
+
+    monkeypatch.setattr(trail_mod, "MAX_KEYS", 5)
+    for n in range(8):
+        trail.handed([(f"many-{n}", "/backup/")], "192.0.2.2")
+    assert len(trail._keys) == 5 and not trail.lookup("key-one") and trail.lookup("many-7")
