@@ -51,13 +51,27 @@ sudo darwin-report 168      # the last week
 
 The report is one page of plain text: requests to the pretend site, the paths and
 browser strings scanners used, Spider flags, bait explored, fake keys used, what the
-decoy farms caught, and whether the channel raised anything. Visitor addresses have
+decoy farms caught and who their visitors were, any address seen in more than one
+place (both farms, a farm and the site, and so on), and whether the channel raised
+anything. It covers exactly the hours asked for, including entries the nightly log
+rotation has set aside. Visitor addresses have
 their last part replaced with `x`, so the report is safe to paste into a chat or an
 issue. `--full` shows whole addresses; keep that version to yourself.
 
 The line to watch most closely is **"decoy FILES touched or planted logins used"**.
 Internet scanners cannot reach those files. If that section is ever not empty,
 someone is inside the server itself: stop it and rebuild it.
+
+## Update it
+
+```
+cd DarwinSystem
+git pull
+sudo bash deploy/setup.sh
+```
+
+Keys, settings and logs are kept. The services restart, so each decoy farm's running
+count of visitors begins again from zero; the logs of who visited are not affected.
 
 ## What to expect
 

@@ -18,8 +18,9 @@ per_site_keys  a site's fake API accepts only keys that site issued, so a swarm
 surge reports  surge_n new visitors within surge_window seconds = "a swarm is
                sweeping the internet"; passed on with the rest of the intel
 
-All brands are fictional. Sites bind to localhost. Visitor identities (the
-User-Agent header) are kept in memory; see docs/RESPONSIBLE_USE.md.
+All brands are fictional. Sites bind to localhost. Visitor identities (address
+and User-Agent header) are kept in memory here; the runner (darwin.hercules.run)
+also writes them to visitors.jsonl unless told not to. See docs/RESPONSIBLE_USE.md.
 
 Hercules is a library: create a Hercules(...), call start(), and poll
 take_intel() or take_signed_intel(key). See simulations/ecosystem/full.py.
@@ -225,6 +226,17 @@ class Hercules:
         if not (ids or toks or surge):
             return None
         return intel.sign({"identities": ids, "tokens": toks, "surge": bool(surge)}, key, sender="hercules")
+
+    def visitor_rows(self):
+        """One row per visitor seen so far: address, browser string, when, how much, which sites."""
+        with self.lock:
+            rows = []
+            for who, v in self.visitors.items():
+                address, _, agent = who.partition("|")
+                rows.append({"address": address, "agent": agent, "first": v["first"],
+                             "last": v.get("last", v["first"]), "requests": v["requests"],
+                             "sites": sorted(v["sites"])})
+        return rows
 
     def stats(self):
         with self.lock:

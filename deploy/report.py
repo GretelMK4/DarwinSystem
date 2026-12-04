@@ -7,9 +7,13 @@ What happened on the test server: one page of plain text.
     sudo darwin-report 24 --full  show whole addresses
 
 The report is safe to paste into a chat by default: the last part of every visitor
-address is replaced with "x". It reads only the logs Darwin and nginx already keep.
+address is replaced with "x". It reads only the logs Darwin and nginx already keep,
+including the copies the nightly log rotation sets aside (name.1, name.2.gz, ...).
 """
 import collections
+import datetime
+import glob
+import gzip
 import json
 import os
 import re
@@ -24,20 +28,53 @@ LINE = re.compile(r'^(\S+) \S+ \S+ \[([^\]]+)\] "(\S+) (\S+)[^"]*" (\d{3}) \S+ "
 ADDRESS = re.compile(r"\b(\d{1,3}\.\d{1,3}\.\d{1,3})\.\d{1,3}\b")
 
 
+def log_lines(path, since):
+    """Every line of a log, oldest first: the rotated copies (path.3.gz, path.2.gz, path.1) and then
+    the log itself. A rotated copy last written before `since` holds nothing recent and is skipped.
+    Raises OSError only if the log itself cannot be read."""
+    rotated = []
+    for old in glob.glob(glob.escape(path) + ".*"):
+        number = old[len(path) + 1:].removesuffix(".gz")
+        try:
+            if number.isdigit() and os.path.getmtime(old) >= since:
+                rotated.append((int(number), old))
+        except OSError:
+            pass
+    for _, old in sorted(rotated, reverse=True):
+        try:
+            with (gzip.open if old.endswith(".gz") else open)(old, "rt", encoding="utf-8", errors="replace") as f:
+                yield from f
+        except (OSError, EOFError):
+            pass
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            yield from f
+    except FileNotFoundError:
+        if not rotated:
+            raise
+
+
 def jsonl(path, since):
     out = []
     try:
-        with open(path, encoding="utf-8", errors="replace") as f:
-            for line in f:
-                try:
-                    rec = json.loads(line)
-                except ValueError:
-                    continue
-                if rec.get("ts", rec.get("t", 0)) >= since:
-                    out.append(rec)
+        for line in log_lines(path, since):
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(rec, dict) and rec.get("ts", rec.get("t", 0)) >= since:
+                out.append(rec)
     except OSError:
         pass
     return out
+
+
+def log_time(text):
+    """nginx's time ("04/Dec/2026:04:01:07 +0000") as seconds since 1970, or None."""
+    try:
+        return datetime.datetime.strptime(text, "%d/%b/%Y:%H:%M:%S %z").timestamp()
+    except ValueError:
+        return None
 
 
 def top(counter, n=8):
@@ -63,22 +100,18 @@ def main(hours=24.0, full=False):
     # the pretend website, as nginx saw it
     hits, addresses, paths, agents, statuses = 0, collections.Counter(), collections.Counter(), collections.Counter(), collections.Counter()
     try:
-        with open(ACCESS_LOG, encoding="utf-8", errors="replace") as f:
-            for line in f:
-                m = LINE.match(line)
-                if not m:
-                    continue
-                try:
-                    when = time.mktime(time.strptime(m.group(2).split()[0], "%d/%b/%Y:%H:%M:%S"))
-                except ValueError:
-                    continue
-                if when < since - 86400:              # log times are local; allow a day's slack, then filter
-                    continue
-                hits += 1
-                addresses[m.group(1)] += 1
-                paths[m.group(4).split("?")[0][:80]] += 1
-                agents[m.group(6)[:80] or "(none)"] += 1
-                statuses[m.group(5)] += 1
+        for line in log_lines(ACCESS_LOG, since):
+            m = LINE.match(line)
+            if not m:
+                continue
+            when = log_time(m.group(2))
+            if when is None or when < since:
+                continue
+            hits += 1
+            addresses[m.group(1)] += 1
+            paths[m.group(4).split("?")[0][:80]] += 1
+            agents[m.group(6)[:80] or "(none)"] += 1
+            statuses[m.group(5)] += 1
     except OSError:
         out += ["", f"(cannot read {ACCESS_LOG})"]
     out += ["", f"Pretend website (port 80): {hits} requests from {len(addresses)} addresses",
@@ -108,17 +141,41 @@ def main(hours=24.0, full=False):
            ([f"    {r.get('time', '')[:16]}  {r.get('summary', '')[:110]}" for r in files[-10:]] or ["    (none)"])
 
     out += ["", "Hercules decoy farms"]
+    seen = {"the pretend website": set(addresses), "the tripwire kit": set(sources)}
     for name in ("hercules-1", "hercules-2"):
-        rows = jsonl(os.path.join(STATE, name, "stats.jsonl"), 0)
+        rows = jsonl(os.path.join(STATE, name, "stats.jsonl"), since - 86400)   # a day extra, to count from
         if not rows:
             out.append(f"    {name}: no record yet")
             continue
         last = rows[-1]
-        first = next((r for r in rows if r.get("t", 0) >= since), rows[0])
-        out.append(f"    {name}: {last.get('identities_caught', 0)} visitors caught in all "
+        before = [r for r in rows if r.get("t", 0) < since]
+        first = before[-1] if before else rows[0]
+        if last.get("identities_caught", 0) < first.get("identities_caught", 0):
+            first = {}                                # the farm restarted and its count began again
+        out.append(f"    {name}: {last.get('identities_caught', 0)} visitors caught since it last started "
                    f"(+{last.get('identities_caught', 0) - first.get('identities_caught', 0)} in this period), "
                    f"{last.get('requests_absorbed', 0)} requests absorbed, {last.get('surge_reports_sent', 0)} sweep "
                    f"warnings, {last.get('messages_sent', 0)} messages sent, {last.get('messages_failed', 0)} failed")
+        latest = {}                                   # each visitor's newest line in this period
+        for r in jsonl(os.path.join(STATE, name, "visitors.jsonl"), since):
+            if r.get("address"):
+                latest[(r["address"], r.get("agent", ""))] = r
+        seen[name] = {address for address, _ in latest}
+        if not latest and not glob.glob(os.path.join(STATE, name, "visitors.jsonl*")):
+            out.append("      who visited: not recorded yet (update Darwin and restart this farm)")
+            continue
+        out.append(f"      visitors in this period: {len(latest)}")
+        for (address, agent), r in sorted(latest.items(), key=lambda kv: -kv[1].get("requests", 0))[:8]:
+            out.append(f"        {r.get('requests', 0):>5} requests on {len(r.get('sites', []))} decoy site(s)  "
+                       f"{address}  {agent[:50] or '(no browser string)'}")
+
+    places = collections.defaultdict(list)
+    for place, found in seen.items():
+        for address in found:
+            places[address].append(place)
+    repeat = sorted((a, p) for a, p in places.items() if len(p) > 1)
+    out += ["", f"Addresses seen in more than one place: {len(repeat)}"] + \
+           ([f"    {a}: {', '.join(p)}" for a, p in repeat[:12]] or ["    (none)"])
 
     channel = [r for r in door + kit if r.get("kind", "").startswith(("comms_", "sweep_", "reported_", "visitor_reported"))]
     out += ["", f"The channel between the plants: {len(channel)} entries"] + top(kinds(channel), 12)
