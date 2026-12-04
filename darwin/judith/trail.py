@@ -152,5 +152,6 @@ class Trail:
             self.counts["keys used"] += 1
             self.counts["keys carried"] += carried
             self._write(address, dict(seen, t=now, event="used", address=address, agent=agent[:200],
-                                      path=path[:160], key=fp))
+                                      path=path[:160], key=fp,
+                                      handed_first=round(entry["first"]) if entry else None))
         return seen
