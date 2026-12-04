@@ -7,13 +7,16 @@ What happened on the test server: one page of plain text.
     sudo darwin-report 24 --full  show whole addresses
 
 The report is safe to paste into a chat by default: the last part of every visitor
-address is replaced with "x". It reads only the logs Darwin and nginx already keep,
+address is replaced with "x" (for the long IPv6 kind, everything after the first three
+groups). Requests the server made to itself, which is what the setup script's checks
+are, are counted apart from visitors. It reads only the logs Darwin and nginx already keep,
 including the copies the nightly log rotation sets aside (name.1, name.2.gz, ...).
 """
 import collections
 import datetime
 import glob
 import gzip
+import ipaddress
 import json
 import os
 import re
@@ -26,6 +29,26 @@ ACCESS_LOG = os.environ.get("DARWIN_ACCESS_LOG", "/var/log/nginx/darwin-site.acc
 SERVICES = ["nginx", "darwin-frontdoor", "darwin-tripwire", "darwin-hercules-1", "darwin-hercules-2"]
 LINE = re.compile(r'^(\S+) \S+ \S+ \[([^\]]+)\] "(\S+) (\S+)[^"]*" (\d{3}) \S+ "[^"]*" "([^"]*)"')
 ADDRESS = re.compile(r"\b(\d{1,3}\.\d{1,3}\.\d{1,3})\.\d{1,3}\b")
+ADDRESS6 = re.compile(r"(?<![\w:.])[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,7}(?![\w:.])")
+
+
+def own(address):
+    """True for the server talking to itself (127.0.0.1, ::1): the setup script's checks, not a visitor."""
+    try:
+        return ipaddress.ip_address(str(address).strip("[]")).is_loopback
+    except ValueError:
+        return False
+
+
+def hide(text):
+    """Replace the last part of every address in the text with "x"."""
+    def six(m):
+        try:
+            groups = ipaddress.IPv6Address(m.group(0)).exploded.split(":")
+        except ValueError:
+            return m.group(0)                         # a time of day or something else with colons
+        return ":".join(g.lstrip("0") or "0" for g in groups[:3]) + ":x"
+    return ADDRESS6.sub(six, ADDRESS.sub(r"\1.x", text))
 
 
 def log_lines(path, since):
@@ -99,6 +122,7 @@ def main(hours=24.0, full=False):
 
     # the pretend website, as nginx saw it
     hits, addresses, paths, agents, statuses = 0, collections.Counter(), collections.Counter(), collections.Counter(), collections.Counter()
+    own_hits = 0
     try:
         for line in log_lines(ACCESS_LOG, since):
             m = LINE.match(line)
@@ -106,6 +130,9 @@ def main(hours=24.0, full=False):
                 continue
             when = log_time(m.group(2))
             if when is None or when < since:
+                continue
+            if own(m.group(1)):
+                own_hits += 1
                 continue
             hits += 1
             addresses[m.group(1)] += 1
@@ -116,6 +143,8 @@ def main(hours=24.0, full=False):
         out += ["", f"(cannot read {ACCESS_LOG})"]
     out += ["", f"Pretend website (port 80): {hits} requests from {len(addresses)} addresses",
             "  answers: " + ", ".join(f"{k}: {v}" for k, v in sorted(statuses.items())) if statuses else "  answers: none",
+            ] + ([f"  (not counted: {own_hits} requests the server made to itself, from the setup checks)"]
+                 if own_hits else []) + [
             "  busiest addresses"] + top(addresses, 5) + ["  most requested paths"] + top(paths) + \
            ["  most common browser strings"] + top(agents, 6)
 
@@ -132,8 +161,11 @@ def main(hours=24.0, full=False):
     kit = jsonl(os.path.join(STATE, "tripwire", "alerts.jsonl"), since)
     sources = collections.Counter(r.get("details", {}).get("Source address", "") for r in kit
                                   if r.get("kind", "").startswith("decoy_") and r.get("details", {}).get("Source address"))
-    ports = collections.Counter(r.get("details", {}).get("Decoy port", "") for r in kit if r.get("kind") == "decoy_touch")
-    out += ["", f"Tripwire kit: {len(kit)} log entries, {len(sources)} different addresses touched its decoy ports",
+    ports = collections.Counter(r.get("details", {}).get("Decoy port", "") for r in kit
+                                if r.get("kind") == "decoy_touch" and not own(r.get("details", {}).get("Source address", "")))
+    own_touches = sum(sources.pop(a) for a in [a for a in sources if own(a)])
+    out += ["", f"Tripwire kit: {len(kit)} log entries, {len(sources)} different addresses touched its decoy ports"
+                + (f" ({own_touches} more touches were the server's own setup checks)" if own_touches else ""),
             "  by kind"] + top(kinds(kit), 14) + ["  decoy ports touched"] + top(ports) + ["  busiest addresses"] + top(sources, 5)
     files = [r for r in kit if r.get("kind") in ("decoy_changed", "decoy_read", "ransomware_pattern",
                                                  "decoy_changed_while_armed", "planted_login_used")]
@@ -156,15 +188,18 @@ def main(hours=24.0, full=False):
                    f"(+{last.get('identities_caught', 0) - first.get('identities_caught', 0)} in this period), "
                    f"{last.get('requests_absorbed', 0)} requests absorbed, {last.get('surge_reports_sent', 0)} sweep "
                    f"warnings, {last.get('messages_sent', 0)} messages sent, {last.get('messages_failed', 0)} failed")
-        latest = {}                                   # each visitor's newest line in this period
+        latest, own_visits = {}, set()                # each visitor's newest line in this period
         for r in jsonl(os.path.join(STATE, name, "visitors.jsonl"), since):
-            if r.get("address"):
+            if own(r.get("address", "")):
+                own_visits.add((r["address"], r.get("agent", "")))
+            elif r.get("address"):
                 latest[(r["address"], r.get("agent", ""))] = r
         seen[name] = {address for address, _ in latest}
-        if not latest and not glob.glob(os.path.join(STATE, name, "visitors.jsonl*")):
+        if not latest and not own_visits and not glob.glob(os.path.join(STATE, name, "visitors.jsonl*")):
             out.append("      who visited: not recorded yet (update Darwin and restart this farm)")
             continue
-        out.append(f"      visitors in this period: {len(latest)}")
+        out.append(f"      visitors in this period: {len(latest)}"
+                   + (" (the server's own setup checks are not counted)" if own_visits else ""))
         for (address, agent), r in sorted(latest.items(), key=lambda kv: -kv[1].get("requests", 0))[:8]:
             out.append(f"        {r.get('requests', 0):>5} requests on {len(r.get('sites', []))} decoy site(s)  "
                        f"{address}  {agent[:50] or '(no browser string)'}")
@@ -182,7 +217,7 @@ def main(hours=24.0, full=False):
 
     text = "\n".join(out) + "\n"
     if not full:
-        text = ADDRESS.sub(r"\1.x", text)
+        text = hide(text)
     sys.stdout.write(text)
 
 

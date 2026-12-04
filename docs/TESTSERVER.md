@@ -53,7 +53,8 @@ The report is one page of plain text: requests to the pretend site, the paths an
 browser strings scanners used, Spider flags, bait explored, fake keys used, what the
 decoy farms caught and who their visitors were, any address seen in more than one
 place (both farms, a farm and the site, and so on), and whether the channel raised
-anything. It covers exactly the hours asked for, including entries the nightly log
+anything. Requests the server made to itself (the setup script's own checks) are
+counted apart from visitors. It covers exactly the hours asked for, including entries the nightly log
 rotation has set aside. Visitor addresses have
 their last part replaced with `x`, so the report is safe to paste into a chat or an
 issue. `--full` shows whole addresses; keep that version to yourself.

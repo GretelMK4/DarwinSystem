@@ -119,3 +119,39 @@ def test_the_farm_writes_each_visitor_once_and_again_when_they_return(tmp_path):
     assert [r["requests"] for r in rows] == [2, 3]
     assert rows[-1] == {"address": "198.51.100.7", "agent": "scanner/1.0", "first": 10.0, "last": 20.0,
                         "requests": 3, "sites": ["a.example"], "t": 20.0, "name": "hercules-1"}
+
+
+def test_long_addresses_are_hidden_too(report, tmp_path, capsys):
+    with open(tmp_path / "access.log", "w") as f:
+        f.write(access_line("2001:db8:2:b:101::6e1", time.time() - 60))
+    hidden = run(report, capsys)
+    assert "2001:db8:2:x" in hidden and "6e1" not in hidden
+    assert "written 20" in hidden                                        # the time of day is left alone
+    assert "2001:db8:2:b:101::6e1" in run(report, capsys, 24.0, True)
+
+
+def test_the_servers_own_checks_are_not_counted_as_visitors(report, tmp_path, capsys):
+    now = time.time()
+    state = tmp_path / "state"
+    with open(tmp_path / "access.log", "w") as f:
+        f.write(access_line("127.0.0.1", now - 60, "/backup/", "curl/8.18.0"))
+        f.write(access_line("::1", now - 60, "/backup/", "curl/8.18.0"))
+        f.write(access_line("203.0.113.5", now - 60, "/wp-login.php"))
+    touch = {"severity": "medium", "kind": "decoy_touch", "ts": now - 60}
+    write_jsonl(state / "tripwire" / "alerts.jsonl", [
+        dict(touch, details={"Source address": "127.0.0.1", "Decoy port": 8000}),
+        dict(touch, details={"Source address": "203.0.113.5", "Decoy port": 2222})])
+    for name in ("hercules-1", "hercules-2"):
+        write_jsonl(state / name / "stats.jsonl", [{"t": now - 60, "identities_caught": 1}])
+        write_jsonl(state / name / "visitors.jsonl", [
+            {"t": now - 60, "address": "127.0.0.1", "agent": "curl/8.18.0", "requests": 1, "sites": ["a.example"]}])
+    out = run(report, capsys, 24.0, True)
+    assert "Pretend website (port 80): 1 requests from 1 addresses" in out
+    assert "not counted: 2 requests the server made to itself" in out
+    assert "/backup/" not in out and "curl" not in out
+    assert "1 different addresses touched its decoy ports (1 more touches were the server's own setup checks)" in out
+    assert "visitors in this period: 0 (the server's own setup checks are not counted)" in out
+    assert "8000" not in out.split("decoy ports touched")[1].split("busiest addresses")[0]
+    assert "Addresses seen in more than one place: 1" in out
+    assert "203.0.113.5: the pretend website, the tripwire kit" in out
+    assert "127.0.0.1" not in out
