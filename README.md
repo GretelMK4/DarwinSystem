@@ -63,8 +63,8 @@ Be clear about this before you rely on anything here.
 | The Spider (`darwin/judith/spider.py`) | Working first version of the phase 2 watcher, on by default: it flags for people and Judith silently seals the flagged address for six hours (`SPIDER=alert` to flag only): per-address ledger with owner-set rules, a site-wide rule for swarms spread over many addresses, gentler handling of addresses listed as shared, fingerprints of Darwin's own files |
 | Signed intel (`darwin/intel.py`) | Working: HMAC-SHA256 envelopes with replay protection; optional per-plant keys, messages addressed to one receiver, reports that expire and can need two plants to agree, fake keys a receiver can check |
 | **Tripwire kit** (`darwin/tripwire/`, `darwin/alerts.py`) | Working, installable: decoy files, a decoy sign-in server, alerts by email or webhook. Tested on Linux in a simulated trial only. [Guide](docs/TRIPWIRE.md) |
-| **Judith's front door** (`darwin/judith/frontdoor.py`) | Working: a pass-through proxy for an existing website with bait paths, the Spider in alert-only mode, alerts and a daily summary. Tested against a simulated site only. [Guide](docs/FRONTDOOR.md) |
-| **Protected communication, phase 3** (`darwin/comms.py`, `darwin/comms_net.py`, `darwin/ed25519.py`) | Working between processes on one machine: a key pair per Hercules, heartbeats, two-witness rule, signed relays between Judith's front door and the tripwire kit. Never run across a real network. [Design and results](docs/PHASE3.md) |
+| **Judith's front door** (`darwin/judith/frontdoor.py`) | Working: a pass-through proxy for an existing website with bait paths, optional AI gateway bait (a fake model gateway and MCP endpoint that hand out fake keys), the Spider in alert-only mode, alerts and a daily summary. Tested against a simulated site only. [Guide](docs/FRONTDOOR.md) |
+| **Protected communication, phase 3** (`darwin/comms.py`, `darwin/comms_net.py`, `darwin/ed25519.py`) | Working between processes on one machine: a key pair per Hercules, heartbeats, two-witness rule, signed relays between Judith's front door and the tripwire kit, and the kit's decoy-port touches counted as a witness. Never run across a real network. [Design and results](docs/PHASE3.md) |
 | Test server (`deploy/`) | One script that sets the whole system up on a small rented Ubuntu server, and a report tool. Tested in a container; not yet run on a real server. [Guide](docs/TESTSERVER.md) |
 | Hercules runner (`darwin/hercules/run.py`) | Working: runs a decoy farm on its own and reports to its receivers over the phase 3 channel |
 | Crawler verification (`darwin/crawlers.py`) | Working, but tested only with fake DNS, never against live search-engine traffic |
@@ -264,7 +264,8 @@ What phase 2 still owes before it can be called finished:
 replayed, read or silenced. Done: a key pair per Hercules, so receivers hold nothing
 that can forge; a two-witness rule; heartbeats and numbering, so blocking and silence
 are noticed; Judith's front door and the tripwire kit passing each other what they
-receive and catching a sender that tells them different things. Still owed: a run
+receive and catching a sender that tells them different things; the tripwire kit
+telling Judith which addresses touched its decoy ports, as one more witness. Still owed: a run
 across a real network, key rotation, encrypted transport, two stolen keys (which still
 win), the demonstration shop moved onto the new channel, and a Spider that cannot be
 switched off by whoever it is watching. See [docs/PHASE3.md](docs/PHASE3.md).

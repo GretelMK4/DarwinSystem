@@ -170,3 +170,93 @@ def test_exact_duplicates_are_harmless():
 def test_unknown_policy_setting_is_refused():
     with pytest.raises(TypeError):
         comms.Policy(seal_qorum=2)
+
+
+# ---------- a peer's own sightings (the tripwire kit's decoy ports) ----------
+
+def peer_setup(streams=comms.STREAMS, **policy):
+    from darwin import ed25519
+    h, kit_key = comms.Sender("hercules-1"), ed25519.generate()
+    r = comms.Receiver("judith", {"hercules-1": h.public_key}, streams, comms.Policy(**policy),
+                       lambda a: a == SHARED, peers={"kit": ed25519.public_key(kit_key).hex()})
+    return h, kit_key, r
+
+
+def test_a_peers_sighting_is_one_witness_and_never_enough_alone():
+    h, kit_key, r = peer_setup()
+    assert r.receive_sighting(comms.wrap_sighting("kit", kit_key, ["203.0.113.5", "198.51.100.9"], 10), 10) == "accepted"
+    assert not r.sealed and not r.actions                               # an address alone seals nobody
+    r.receive(h.intel(20, ["203.0.113.5|bot-a", "192.0.2.1|elsewhere"]), 20)
+    assert r.is_sealed("203.0.113.5|bot-a", 21) and not r.is_sealed("192.0.2.1|elsewhere", 21)
+    seal = [a for a in r.actions if a["action"] == "seal"][0]
+    assert seal["support"] == ["hercules-1", "peer:kit"]
+
+
+def test_a_sighting_after_the_report_counts_too_and_wears_off():
+    h, kit_key, r = peer_setup()
+    r.receive(h.intel(10, ["203.0.113.5|bot-a"]), 10)
+    assert not r.is_sealed("203.0.113.5|bot-a", 11)
+    r.receive_sighting(comms.wrap_sighting("kit", kit_key, ["203.0.113.5"], 30), 30)
+    assert r.is_sealed("203.0.113.5|bot-a", 31)
+    h2, kit2, r2 = peer_setup()
+    r2.receive_sighting(comms.wrap_sighting("kit", kit2, ["203.0.113.5"], 10), 10)
+    r2.tick(700)
+    r2.receive(h2.intel(700, ["203.0.113.5|bot-a"]), 700)               # the sighting is older than the window
+    assert not r2.is_sealed("203.0.113.5|bot-a", 701)
+
+
+def test_a_sighting_and_judiths_own_eyes_are_two_witnesses():
+    _, kit_key, r = peer_setup()
+    r.receive_sighting(comms.wrap_sighting("kit", kit_key, ["203.0.113.5"], 10), 10)
+    r.local_evidence("203.0.113.5|bot-a", 12)                           # it used a fake key on the site
+    assert r.is_sealed("203.0.113.5|bot-a", 13)
+    r.local_evidence("192.0.2.77|bot-b", 14)                            # Judith alone is still one witness
+    assert not r.is_sealed("192.0.2.77|bot-b", 15)
+
+
+def test_sightings_are_checked_like_every_other_message():
+    from darwin import ed25519
+    h, kit_key, r = peer_setup()
+    stranger = ed25519.generate()
+    good = comms.wrap_sighting("kit", kit_key, ["203.0.113.5"], 10)
+    assert r.receive_sighting(comms.wrap_sighting("kit", stranger, ["203.0.113.5"], 10), 10) == "rejected: bad sighting signature"
+    assert r.receive_sighting(comms.wrap_sighting("mallory", stranger, ["203.0.113.5"], 10), 10) == "rejected: sighting peer not approved"
+    assert r.receive_sighting(dict(good, addresses=["192.0.2.1"]), 10) == "rejected: bad sighting signature"
+    assert r.receive_sighting(good, 400) == "rejected: stale sighting"
+    for bad in ({"sighting": "kit"}, None, dict(good, addresses=[]), dict(good, addresses=["1.2.3.4|bot"]),
+                dict(good, addresses="203.0.113.5")):
+        assert r.receive_sighting(bad, 10) == "rejected: malformed sighting"
+    assert r.receive_sighting(good, 10) == "accepted"
+    assert r.receive_sighting(good, 11) == "duplicate"
+    # a Hercules key cannot sign a sighting, and a peer's sighting cannot name a visitor outright
+    assert r.receive_sighting(comms.wrap_sighting("hercules-1", h._secret, ["203.0.113.5"], 10), 10) == "rejected: sighting peer not approved"
+
+
+def test_sightings_can_be_refused_and_venus_never_takes_them():
+    _, kit_key, r = peer_setup(peer_sightings=False)
+    assert r.receive_sighting(comms.wrap_sighting("kit", kit_key, ["203.0.113.5"], 10), 10) == "rejected: sightings not taken"
+    _, kit_key, venus = peer_setup(streams=("warning",))
+    assert venus.receive_sighting(comms.wrap_sighting("kit", kit_key, ["203.0.113.5"], 10), 10) == "rejected: sightings not taken"
+
+
+def test_a_peer_can_name_only_so_many_addresses_an_hour():
+    h, kit_key, r = peer_setup(peer_address_cap=3)
+    r.receive_sighting(comms.wrap_sighting("kit", kit_key, [f"203.0.113.{i}" for i in range(1, 6)], 10), 10)
+    assert "over_cap" in kinds(r) and len(r._addr) == 3
+    r.receive(h.intel(20, ["203.0.113.5|late", "203.0.113.1|early"]), 20)   # sorted: .1, .2, .3 were read
+    assert r.is_sealed("203.0.113.1|early", 21) and not r.is_sealed("203.0.113.5|late", 21)
+
+
+def test_a_shared_address_is_still_only_watched_with_a_sighting():
+    h, kit_key, r = peer_setup()
+    r.receive_sighting(comms.wrap_sighting("kit", kit_key, [SHARED], 10), 10)
+    r.receive(h.intel(20, [f"{SHARED}|Chrome"]), 20)
+    assert not r.is_sealed(f"{SHARED}|Chrome", 21) and f"{SHARED}|Chrome" in r.watch
+
+
+def test_old_sightings_are_forgotten():
+    _, kit_key, r = peer_setup()
+    r.receive_sighting(comms.wrap_sighting("kit", kit_key, ["203.0.113.5"], 10), 10)
+    assert r._addr and r._sightings
+    r.tick(10 + 601)
+    assert not r._addr and not r._sightings

@@ -39,6 +39,11 @@ Settings (<folder>/config.json)
                         real site answers.
     bait.api            also serve Judith's fake key API under this path
                         (default off: many real sites have an API)
+    bait.ai             paths answered as an exposed AI gateway: a liveness
+                        check, a model list, and an MCP endpoint whose tools
+                        hand out fake keys (darwin/judith/aibait.py). Default
+                        off; aibait.PATHS is the full set. Like every bait
+                        path, one the real site answers is never used.
     spider              settings for the Spider, by their names in spider.py
                         ({"breadth": 150, "crowd_nets": "10.20.0.0/16"})
     spider.ignore       addresses or networks the Spider never records
@@ -93,6 +98,7 @@ from http.server import ThreadingHTTPServer
 
 from darwin import alerts, comms_net, crawlers
 from darwin.httpbase import QuietHandler
+from darwin.judith import aibait
 from darwin.judith import pitcher as ts
 from darwin.judith import spider as spider_mod
 
@@ -118,7 +124,7 @@ def default_config(upstream="http://127.0.0.1:8000", name="my-website", host="12
         "upstream_timeout": 30,
         "preserve_host": True,
         "trusted_proxies": [],
-        "bait": {"paths": ["/backup/", "/internal/", "/.git/", "/.env"], "api": None, "deep": 2},
+        "bait": {"paths": ["/backup/", "/internal/", "/.git/", "/.env"], "api": None, "ai": [], "deep": 2},
         "spider": {"ignore": []},
         "comms": None,
         "alerts": {"console": True, "email": None, "webhook": None,
@@ -147,9 +153,14 @@ def check_config(cfg) -> dict:
         raise ConfigError("upstream must be an http:// or https:// address")
     if up.path not in ("", "/") or up.query:
         raise ConfigError("upstream must be a site address without a path")
+    if not isinstance(cfg["bait"]["ai"], list):
+        raise ConfigError("bait.ai must be a list of paths (see darwin/judith/aibait.py)")
     for path in cfg["bait"]["paths"] + ([cfg["bait"]["api"]] if cfg["bait"]["api"] else []):
         if not (isinstance(path, str) and path.startswith("/") and len(path) > 1):
             raise ConfigError(f"bait path {path!r} must start with / and name something")
+    for path in cfg["bait"]["ai"]:
+        if path not in aibait.PATHS:
+            raise ConfigError(f"bait.ai path {path!r} is not one of {', '.join(aibait.PATHS)}")
     _nets(cfg["trusted_proxies"], "trusted_proxies")
     _nets(cfg["spider"].get("ignore"), "spider.ignore")
     try:
@@ -251,6 +262,7 @@ class FrontDoor:
         self.ignore = _nets(self.cfg["spider"].get("ignore"), "spider.ignore")
         self.bait_paths = list(self.cfg["bait"]["paths"])
         self.bait_api = self.cfg["bait"]["api"]
+        self.bait_ai = list(self.cfg["bait"]["ai"])
         self.crawlers = crawler_check or crawlers.CrawlerVerifier()
         log = os.path.join(folder, "alerts.jsonl") if folder else None
         self.alerter = alerter or alerts.from_config(self.cfg["alerts"], self.name, log, self.cfg.get("contact", ""))
@@ -302,7 +314,8 @@ class FrontDoor:
         if spider_thread:
             self.spider.start()
         details = {"Listening on": f"{listen['host']}:{self.port}", "Real site": self.cfg["upstream"],
-                   "Bait paths": ", ".join(self.bait_paths + ([self.bait_api] if self.bait_api else [])) or "none"}
+                   "Bait paths": ", ".join(self.bait_paths + ([self.bait_api] if self.bait_api else [])) or "none",
+                   "AI gateway bait": ", ".join(self.bait_ai) or "off"}
         if self.skipped_bait:
             details["Bait paths NOT used (the real site answers them)"] = self.skipped_bait
         if self.node:
@@ -343,7 +356,7 @@ class FrontDoor:
     def _check_bait(self):
         """Never hide a real page: drop any bait path that the real site itself answers."""
         usable = []
-        for path in self.bait_paths + ([self.bait_api] if self.bait_api else []):
+        for path in self.bait_paths + ([self.bait_api] if self.bait_api else []) + self.bait_ai:
             status, server = self.upstream.status_of(path)
             self._server_header = self._server_header or server
             if status is None:
@@ -353,6 +366,7 @@ class FrontDoor:
             else:
                 self.skipped_bait.append(f"{path} (the real site answered {status})")
         self.bait_paths = [p for p in self.bait_paths if p in usable]
+        self.bait_ai = [p for p in self.bait_ai if p in usable]
         if self.bait_api not in usable:
             self.bait_api = None
 
@@ -375,6 +389,8 @@ class FrontDoor:
         return peer
 
     def bait_for(self, path):
+        if self.bait_ai and (path in self.bait_ai or path.rstrip("/") in self.bait_ai):
+            return "ai"
         if self.bait_api and (path == self.bait_api.rstrip("/") or path.startswith(self.bait_api)):
             return "api"
         for p in self.bait_paths:
@@ -410,7 +426,7 @@ class FrontDoor:
         if not key:
             query = urllib.parse.parse_qs(urllib.parse.urlsplit(h.path).query)
             key = next((v[0] for k, v in query.items() if k.lower() in ("key", "api_key", "apikey", "token")), "")
-            key = key[8:] if key.startswith("sk_live_") else key
+            key = ts.bare_key(key)
         if not key:
             return
         with ts.LOCK:
@@ -429,7 +445,63 @@ class FrontDoor:
                 "your site and is now trying them. It opens nothing. Look the address up and consider "
                 "blocking it at your firewall or host. " + ONLY_RESPONSE, key=f"fakekey|{address}")
 
+    def _ai_body(self, h):
+        """The body of a request to the AI bait, or None after refusing it. Small bodies only."""
+        if h.command not in ("POST", "PUT", "PATCH"):
+            return b""
+        if h.headers.get("Transfer-Encoding"):
+            return self._plain(h, 411, "Length Required")
+        try:
+            length = int(h.headers.get("Content-Length", "0"))
+        except ValueError:
+            length = -1
+        if not 0 <= length <= aibait.MAX_BODY:
+            return self._plain(h, 413 if length > 0 else 400, "Payload Too Large" if length > 0 else "Bad Request")
+        return h.rfile.read(length)
+
+    def _serve_ai_bait(self, h, path, address, ua):
+        with self._lock:
+            self.counts["bait requests"] += 1
+            self.counts["AI bait requests"] += 1
+            self._bait_by[address] += 1
+        if not self._bait_slots.acquire(blocking=False):
+            return self._plain(h, 404, "Not Found")
+        try:
+            if h.command not in ("GET", "HEAD", "POST"):
+                return self._plain(h, 405, "Method Not Allowed")
+            body = self._ai_body(h)
+            if body is None:
+                return
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(h.path).query)
+            code, obj, explored = aibait.respond(h.command, path, query, h.headers, body)
+            if explored:
+                if self.node:
+                    self.node.local_evidence(f"{address}|{ua}")
+                self.alerter.alert(
+                    "medium", "ai_bait_explored", f"{address} is working the AI gateway bait on {self.name}",
+                    {"Source address": address, "Request": f"{h.command} {alerts.clean(path, 120)}",
+                     "Browser string": alerts.clean(ua, 120) or "(none)"},
+                    "No AI gateway is here; the visitor called a tool or sent a key on a fake one, and is being "
+                    "handed generated keys that open nothing. A single probe of these paths is routine and is "
+                    "not reported; this visitor went further. " + ONLY_RESPONSE, key=f"aibait|{address}")
+            data = b"" if obj is None else json.dumps(obj).encode()
+            time.sleep(0.15)
+            h.send_response_only(code)
+            if self._server_header:
+                h.send_header("Server", self._server_header)
+            h.send_header("Date", h.date_time_string())
+            if obj is not None:
+                h.send_header("Content-Type", "application/json")
+            h.send_header("Content-Length", str(len(data)))
+            h.end_headers()
+            if h.command != "HEAD":
+                h.wfile.write(data)
+        finally:
+            self._bait_slots.release()
+
     def _serve_bait(self, h, bait, path, address, ua):
+        if bait == "ai":
+            return self._serve_ai_bait(h, path, address, ua)
         with self._lock:
             self.counts["bait requests"] += 1
             self._bait_by[address] += 1
@@ -639,6 +711,7 @@ class FrontDoor:
              "Busiest addresses (different pages; the Spider's limit is %d)" % limit:
                  [f"{a}: {n}" for n, a in busiest] or ["none"],
              "Requests to bait paths": f"{counts['bait requests']} from {len(bait_by)} addresses",
+             "Of those, to the AI gateway bait": counts["AI bait requests"],
              "Spider flags": counts["spider flags"],
              "Fake keys used": counts["fake keys used"],
              "Requests from visitors reported by two witnesses": counts["reported visitors seen"],
@@ -677,7 +750,7 @@ def cmd_check(args):
     if status is None:
         sys.exit(f"cannot reach the real site at {cfg['upstream']}")
     print(f"real site {cfg['upstream']} answered {status} for /")
-    for path in cfg["bait"]["paths"] + ([cfg["bait"]["api"]] if cfg["bait"]["api"] else []):
+    for path in cfg["bait"]["paths"] + ([cfg["bait"]["api"]] if cfg["bait"]["api"] else []) + cfg["bait"]["ai"]:
         status, _ = up.status_of(path)
         print(f"bait {path:14} " + ("ok: the real site has nothing there" if status in (404, 410) else
                                     f"WILL NOT BE USED: the real site answered {status}"))

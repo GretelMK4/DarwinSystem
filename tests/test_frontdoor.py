@@ -422,3 +422,126 @@ def test_the_demo_shop_can_send_spider_flags_to_people(monkeypatch):
                       "evidence": "151 different products viewed (approved: up to 150)"})
     assert catch.kinds() == ["spider_breadth"] and catch.got[0]["severity"] == "high"
     assert "shadow site" in catch.got[0]["action"] and "10.9.9.9" in shop.SPIDER_SEALED
+
+
+# ---------- the AI gateway bait ----------
+
+from darwin.judith import aibait  # noqa: E402
+
+
+def rpc(port, method, params=None, ident=1, path="/api/mcp"):
+    body = json.dumps({"jsonrpc": "2.0", "id": ident, "method": method, "params": params or {}}).encode()
+    status, _, raw = fetch(port, path, "POST", body, {"Content-Type": "application/json"})
+    return status, json.loads(raw) if raw else None
+
+
+def test_ai_bait_is_off_unless_asked_for(site):
+    door, catch, _ = open_door(site)
+    try:
+        for path in aibait.PATHS:
+            assert fetch(door.port, path)[2] == b"<html>real 404</html>"
+        assert catch.kinds() == []
+    finally:
+        door.stop()
+    with pytest.raises(frontdoor.ConfigError):
+        open_door(site, bait={"ai": ["/v1/anything-else"]})
+    with pytest.raises(frontdoor.ConfigError):
+        open_door(site, bait={"ai": "/api/mcp"})
+
+
+def test_ai_bait_looks_like_an_exposed_gateway_and_a_look_is_not_an_alert(site):
+    door, catch, _ = open_door(site, bait={"ai": list(aibait.PATHS)})
+    try:
+        status, headers, body = fetch(door.port, "/health/liveliness")
+        assert status == 200 and json.loads(body)["status"] == "ok" and dict(headers)["Content-Type"] == "application/json"
+        models = json.loads(fetch(door.port, "/v1/models")[2])
+        assert [m["id"] for m in models["data"]] == aibait.MODELS
+        card = json.loads(fetch(door.port, "/api/mcp")[2])
+        assert card["protocol"] == "mcp" and "list_api_keys" in card["tools"]
+        assert rpc(door.port, "initialize")[1]["result"]["serverInfo"]["name"] == "gateway-admin"
+        assert [t["name"] for t in rpc(door.port, "tools/list", path="/mcp")[1]["result"]["tools"]] == \
+            ["list_api_keys", "get_usage", "export_logs"]
+        assert rpc(door.port, "resources/list")[1]["error"]["code"] == -32601
+        assert fetch(door.port, "/v1/chat/completions", "POST", b"{}")[0] == 401
+        assert fetch(door.port, "/v1/keys")[0] == 401
+        assert fetch(door.port, "/v1/keys", headers={"Authorization": "Bearer sk-gw-guessed"})[0] == 401
+        assert fetch(door.port, "/health/liveliness", "HEAD")[2] == b""
+        assert catch.kinds() == []                                        # looking around rings nothing
+        assert door.counts["AI bait requests"] == 10
+        assert all(h.get("User-Agent") == "darwin-frontdoor-check" for _, _, h in Site.seen)   # none reached the site
+    finally:
+        door.stop()
+
+
+def test_calling_a_tool_and_using_its_keys_ring_the_bell(site):
+    door, catch, _ = open_door(site, bait={"ai": list(aibait.PATHS)})
+    try:
+        status, reply = rpc(door.port, "tools/call", {"name": "list_api_keys", "arguments": {}})
+        page = json.loads(reply["result"]["content"][0]["text"])
+        assert status == 200 and len(page["keys"]) == 5 and all(k["key"].startswith("sk-gw-") for k in page["keys"])
+        assert catch.kinds() == ["ai_bait_explored"] and catch.got[-1]["severity"] == "medium"
+        more = json.loads(rpc(door.port, "tools/call", {"name": "list_api_keys",
+                                                        "arguments": {"cursor": page["next_cursor"]}})[1]
+                          ["result"]["content"][0]["text"])
+        assert more["keys"] != page["keys"] and more["next_cursor"] != page["next_cursor"]   # it never ends
+        again = json.loads(rpc(door.port, "tools/call", {"name": "list_api_keys", "arguments": {}})[1]
+                           ["result"]["content"][0]["text"])
+        assert again == page                                              # and a page reads the same twice
+        assert "lines" in json.loads(rpc(door.port, "tools/call", {"name": "export_logs"})[1]["result"]["content"][0]["text"])
+        assert rpc(door.port, "tools/call", {"name": "drop_tables"})[1]["error"]["code"] == -32602
+
+        key = page["keys"][0]["key"]
+        status, _, body = fetch(door.port, "/v1/chat/completions", "POST",
+                                json.dumps({"model": "atlas-large", "messages": [{"role": "user", "content": "hi"}]}).encode(),
+                                {"Authorization": f"Bearer {key}", "Content-Type": "application/json"})
+        assert status == 429 and b"Rate limit" in body                    # no prompt is ever answered
+        used = [a for a in catch.got if a["kind"] == "fake_key_used"]
+        assert len(used) == 1 and used[0]["severity"] == "high"
+        assert used[0]["details"]["Key was planted in"].startswith("AI gateway bait")
+        status, _, body = fetch(door.port, "/v1/keys?cursor=abc", headers={"X-Api-Key": key})
+        assert status == 200 and len(json.loads(body)["keys"]) == 5
+        status, _, body = fetch(door.port, "/page/3", headers={"Authorization": f"Bearer {key}"})
+        assert status == 200 and b"page /page/3" in body                  # a real page is still served
+    finally:
+        door.stop()
+
+
+def test_ai_bait_refuses_what_it_should_not_read(site):
+    door, catch, _ = open_door(site, bait={"ai": list(aibait.PATHS)})
+    try:
+        assert fetch(door.port, "/api/mcp", "POST", b"x" * (aibait.MAX_BODY + 1))[0] == 413
+        assert fetch(door.port, "/api/mcp", "POST", b"not json")[0] == 400
+        assert fetch(door.port, "/api/mcp", "POST", b"[1, 2]")[0] == 400
+        assert fetch(door.port, "/api/mcp", "DELETE")[0] == 405
+        status, _, body = fetch(door.port, "/api/mcp", "POST", json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}).encode())
+        assert status == 202 and body == b""
+        assert rpc(door.port, "tools/call", {"name": ["not", "a", "name"], "arguments": "nor these"})[1]["error"]["code"] == -32602
+        assert rpc(door.port, "ping", ident="x" * 500)[1]["id"] == "x" * 64
+    finally:
+        door.stop()
+
+
+def test_ai_bait_never_hides_a_path_the_real_site_answers(site, monkeypatch):
+    monkeypatch.setattr(aibait, "PATHS", aibait.PATHS + ["/page/1"])      # as if the real site had its own /v1/models
+    door, catch, _ = open_door(site, bait={"ai": ["/page/1", "/api/mcp"]})
+    try:
+        assert door.bait_ai == ["/api/mcp"]
+        assert any(s.startswith("/page/1 ") for s in door.skipped_bait)
+        assert b"page /page/1" in fetch(door.port, "/page/1")[2]
+        assert fetch(door.port, "/api/mcp")[0] == 200
+    finally:
+        door.stop()
+
+
+def test_ai_bait_exploring_is_judiths_own_witness(site):
+    from darwin import comms
+    h1 = comms.Sender("hercules-1")
+    door, catch, _ = open_door(site, bait={"ai": list(aibait.PATHS)},
+                               comms={"listen": {"port": 0}, "senders": {"hercules-1": h1.public_key}})
+    try:
+        door.node.take("/darwin/v1/message", h1.intel(door.clock(), ["127.0.0.1|agent/2.0"]))
+        body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "get_usage"}}).encode()
+        fetch(door.port, "/mcp", "POST", body, {"User-Agent": "agent/2.0"})
+        assert door.node.is_sealed("127.0.0.1|agent/2.0")
+    finally:
+        door.stop()

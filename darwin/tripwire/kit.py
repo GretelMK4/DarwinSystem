@@ -323,3 +323,5 @@ class Kit:
             self.alerter.alert("info", kind, summary + " (address is on the ignore list)", details)
         else:
             self.alerter.alert(severity, kind, summary, details, action, key=key)
+            if self.node:                       # a touch on a decoy is this kit's own sighting: tell Judith
+                self.node.report_sighting(src)

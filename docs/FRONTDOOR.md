@@ -93,6 +93,20 @@ machine only.
   asks the real site for each one and refuses to use any that exists.
 - **The fake API.** `bait.api` (for example `"/api/v1/"`) adds Judith's fake key API.
   It is off by default because many real sites have an API.
+- **The AI gateway bait.** `bait.ai` answers a few paths as if an AI gateway had been
+  left exposed, which scanners and agents now look for the way they look for `/.env`:
+  `/health/liveliness` and `/health/readiness`, `/v1/models`, `/v1/keys`,
+  `/v1/chat/completions`, and an MCP endpoint (the protocol AI agents use to call
+  tools) at `/api/mcp` and `/mcp`. The MCP tools hand out fake keys, fake usage figures
+  and fake logs, a page at a time, for as long as the caller keeps asking. No model is
+  behind any of it and no prompt is ever answered or kept; the gateway, its model names
+  and its key prefix are invented. Looking at these paths is only counted. Calling a
+  tool or sending a key is reported ("working the AI gateway bait"), and a key from it
+  used anywhere on the site is reported like any other fake key. It is off by default.
+  To turn all of it on:
+  `"ai": ["/api/mcp", "/mcp", "/v1/models", "/v1/chat/completions", "/v1/keys", "/health/liveliness", "/health/readiness"]`.
+  List fewer if your site uses some of these paths; one the real site answers is never
+  used.
 
 ## What the trial showed
 
