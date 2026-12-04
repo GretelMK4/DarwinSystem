@@ -13,7 +13,7 @@ once, so that its limits can be set from real traffic instead of simulations.
 |---|---|---|
 | A pretend website for an invented parts supplier (410 pages) | port 80, through Judith's front door | an ordinary small catalogue site |
 | Judith's bait | port 80: `/backup/`, `/.env`, `/.git/`, `/internal/` | generated folders, files and fake keys |
-| Judith's AI gateway bait | port 80: `/api/mcp`, `/mcp`, `/sse`, `/openapi.json`, `/v1/models`, `/v1/keys`, `/v1/usage`, `/v1/chat/completions`, `/health/liveliness`, `/health/readiness` | what looks like an AI gateway left open: a model list, an API description, and tools that hand out fake keys and make new ones. A fake key is told it is live, funded, and out of requests until the next hour. No model is behind it and no prompt is answered |
+| Judith's AI gateway bait | port 80: `/api/mcp`, `/mcp`, `/sse`, `/openapi.json`, `/v1/models`, `/v1/keys`, `/v1/usage`, `/v1/chat/completions`, `/health/liveliness`, `/health/readiness` | what looks like an AI gateway left open: a model list, an API description, and tools that hand out fake keys and make new ones. A fake key is told it is live and funded, and that the model behind the gateway is busy. No model is behind it and no prompt is answered |
 | Pointers to the bait | port 80: extra lines in `robots.txt`, a staff note in a comment on the home page, and lines in the fake `/.env` | where the bait is, for a visitor that reads what browsers do not show |
 | Two Hercules decoy farms | ports 8080-8081 and 8888-8889 | four fake sites, nothing real behind them |
 | The tripwire kit's decoy sign-in page and ports | 8000, and 2222, 3389, 5900 | a staff sign-in page that never lets anyone in; ports that accept and hang up |
