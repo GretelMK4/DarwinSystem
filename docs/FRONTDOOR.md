@@ -110,9 +110,17 @@ machine only.
   the fake `/.env` points to it.
 - **Leaving with something.** The AI bait is built so that a visitor believes what it
   took is worth keeping. `/v1/usage` says its key is active with most of a budget
-  unspent. `/v1/chat/completions` says the key is only out of requests until the top of
-  the hour, and when to try again. That is a reason to keep the key, hand it on, and
-  come back, and each of those is something the trail can see.
+  unspent. `/v1/chat/completions` says the model behind the gateway is overloaded and
+  to retry shortly, three times, and after that to retry after the hour. The key is
+  never the problem. That is a reason to keep the key, hand it on, and come back, and
+  each of those is something the trail can see.
+- **A story that agrees with itself.** A careful visitor compares answers. What the
+  gateway says about a key (budget, models, spend) is worked out from the key itself,
+  so the listing, the reply that made it and `/v1/usage` always match, also after a
+  restart. A key just made has spent nothing and has its whole hour of requests.
+  `/v1/keys` and the `list_api_keys` tool show the same keys, page after page. A cursor
+  is accepted only if this server issued it, for that listing. A provider's key is
+  refused as a gateway key (and its use is still reported).
 - **The trail.** Every fake key served and every use of one is written to
   `trail.jsonl` in the front door's folder: the time, the visitor's address and browser
   string, where the key was planted, and a fingerprint of the key (never the key). A

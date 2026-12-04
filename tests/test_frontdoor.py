@@ -501,11 +501,11 @@ def test_calling_a_tool_and_using_its_keys_ring_the_bell(site):
         status, _, body = fetch(door.port, "/v1/chat/completions", "POST",
                                 json.dumps({"model": "atlas-large", "messages": [{"role": "user", "content": "hi"}]}).encode(),
                                 {"Authorization": f"Bearer {key}", "Content-Type": "application/json"})
-        assert status == 429 and b"Rate limit" in body                    # no prompt is ever answered
+        assert status == 503 and b"overloaded" in body                    # no prompt is ever answered
         used = [a for a in catch.got if a["kind"] == "fake_key_used"]
         assert len(used) == 1 and used[0]["severity"] == "high"
         assert used[0]["details"]["Key was planted in"].startswith("AI gateway bait")
-        status, _, body = fetch(door.port, "/v1/keys?cursor=abc", headers={"X-Api-Key": key})
+        status, _, body = fetch(door.port, "/v1/keys", headers={"X-Api-Key": key})
         assert status == 200 and len(json.loads(body)["keys"]) == 5
         status, _, body = fetch(door.port, "/page/3", headers={"Authorization": f"Bearer {key}"})
         assert status == 200 and b"page /page/3" in body                  # a real page is still served
@@ -606,10 +606,13 @@ def test_a_minted_key_is_the_visitors_own_and_looks_like_it_works(site):
         assert usage["status"] == "active" and usage["remaining_usd"] > 1000 and usage["key"] == "..." + one["key"][-4:]
         assert usage == json.loads(fetch(door.port, "/v1/usage", headers=auth)[2])   # the same answer every time
         status, headers, body = fetch(door.port, "/v1/chat/completions", "POST", b'{"messages": []}', auth)
-        assert status == 429 and 0 < int(dict(headers)["Retry-After"]) <= 3600 and b"resets at" in body
+        assert status == 503 and 0 < int(dict(headers)["Retry-After"]) < 60 and b"overloaded" in body
         providers = call(door.port, "get_provider_credentials")["providers"]
         assert all(p["api_key"].startswith("sk-up-") and ".internal" in p["base_url"] for p in providers)
-        assert fetch(door.port, "/v1/usage", headers={"Authorization": f"Bearer {providers[0]['api_key']}"})[0] == 200
+        before = door.counts["fake keys used"]
+        upstream = {"Authorization": f"Bearer {providers[0]['api_key']}"}
+        assert fetch(door.port, "/v1/usage", headers=upstream)[0] == 401          # a provider's key is not a gateway key
+        assert door.counts["fake keys used"] == before + 1                        # but using it is still seen
     finally:
         door.stop()
 
@@ -723,3 +726,102 @@ def test_the_trail_reads_rotated_copies_and_keeps_within_its_limits(tmp_path, mo
     for n in range(8):
         trail.handed([(f"many-{n}", "/backup/")], "192.0.2.2")
     assert len(trail._keys) == 5 and not trail.lookup("key-one") and trail.lookup("many-7")
+
+
+# ---------- the bait's story agrees with itself ----------
+
+def test_what_the_gateway_says_about_a_key_is_the_same_everywhere(site):
+    door, _, _ = open_door(site, bait=ALL_AI)
+    try:
+        minted = call(door.port, "create_api_key", {"team": "evals"})
+        usage = json.loads(fetch(door.port, "/v1/usage", headers={"Authorization": f"Bearer {minted['key']}"})[2])
+        assert usage["monthly_budget_usd"] == minted["monthly_budget_usd"] == 10000
+        assert usage["models"] == minted["models"] == aibait.MODELS
+        assert usage["spent_usd"] == 0.0 and usage["remaining_usd"] == 10000      # a new key has spent nothing
+        assert usage["requests_left_this_hour"] == usage["rate_limit_requests_per_hour"] > 0
+
+        for listed in call(door.port, "list_api_keys")["keys"]:           # and a listed key is what its listing said
+            seen = json.loads(fetch(door.port, "/v1/usage", headers={"Authorization": f"Bearer {listed['key']}"})[2])
+            assert seen["monthly_budget_usd"] == listed["monthly_budget_usd"] and seen["models"] == listed["models"]
+            assert 0 < seen["spent_usd"] < seen["monthly_budget_usd"]
+            assert round(seen["monthly_budget_usd"] - seen["spent_usd"], 2) == seen["remaining_usd"]
+    finally:
+        door.stop()
+
+
+def test_a_minted_key_is_still_known_as_new_after_a_restart(site, tmp_path):
+    door, _, _ = open_door(site, tmp_path, bait=ALL_AI)
+    key = call(door.port, "create_api_key")["key"]
+    listed = call(door.port, "list_api_keys")["keys"][0]
+    door.stop()
+    with ts.LOCK:
+        ts.HONEYTOKENS.clear()
+    door, _, _ = open_door(site, tmp_path, bait=ALL_AI)
+    try:
+        usage = json.loads(fetch(door.port, "/v1/usage", headers={"Authorization": f"Bearer {key}"})[2])
+        assert usage["spent_usd"] == 0.0 and usage["monthly_budget_usd"] == 10000 and usage["models"] == aibait.MODELS
+        again = json.loads(fetch(door.port, "/v1/usage", headers={"Authorization": f"Bearer {listed['key']}"})[2])
+        assert again["monthly_budget_usd"] == listed["monthly_budget_usd"] and again["models"] == listed["models"]
+    finally:
+        door.stop()
+
+
+def test_both_doors_show_the_same_keys_page_after_page(site):
+    door, _, _ = open_door(site, bait=ALL_AI)
+    try:
+        by_tool = call(door.port, "list_api_keys")
+        auth = {"Authorization": f"Bearer {by_tool['keys'][0]['key']}"}
+        by_api = json.loads(fetch(door.port, "/v1/keys", headers=auth)[2])
+        assert by_api == by_tool
+        cursor = by_tool["next_cursor"]
+        second_tool = call(door.port, "list_api_keys", {"cursor": cursor})
+        second_api = json.loads(fetch(door.port, f"/v1/keys?cursor={cursor}", headers=auth)[2])
+        assert second_api == second_tool and second_tool["keys"] != by_tool["keys"]
+        third = call(door.port, "list_api_keys", {"cursor": second_tool["next_cursor"]})
+        assert len({k["key"] for page in (by_tool, second_tool, third) for k in page["keys"]}) == 15
+    finally:
+        door.stop()
+
+
+def test_a_cursor_this_server_did_not_issue_is_refused(site):
+    door, _, _ = open_door(site, bait=ALL_AI)
+    try:
+        keys = call(door.port, "list_api_keys")
+        logs = call(door.port, "export_logs")
+        auth = {"Authorization": f"Bearer {keys['keys'][0]['key']}"}
+        good = keys["next_cursor"]
+        bad = ["abc", "x" * 200, "MTo=", good[:-1] + ("A" if good[-1] != "A" else "B"), good + good, "%%%",
+               logs["next_cursor"]]                                       # a cursor for another listing
+        for cursor in bad + [7, ["a"], {"a": 1}]:
+            reply = rpc(door.port, "tools/call", {"name": "list_api_keys", "arguments": {"cursor": cursor}})[1]
+            assert reply["error"] == {"code": -32602, "message": "Invalid cursor"}, cursor
+        for cursor in bad:
+            status, _, body = fetch(door.port, "/v1/keys?cursor=" + cursor.replace("%", "%25"), headers=auth)
+            assert status == 400 and json.loads(body)["error"]["message"] == "Invalid cursor."
+        assert rpc(door.port, "tools/call", {"name": "export_logs", "arguments": {"cursor": good}})[1]["error"]["code"] == -32602
+        assert "lines" in call(door.port, "export_logs", {"cursor": logs["next_cursor"]})
+        assert call(door.port, "list_api_keys", {"cursor": ""}) == keys   # no cursor: the first page
+    finally:
+        door.stop()
+
+
+def test_a_new_key_meets_a_busy_model_before_it_meets_a_limit(site):
+    door, _, _ = open_door(site, bait=ALL_AI)
+    try:
+        key = call(door.port, "create_api_key")["key"]
+        auth = {"Authorization": f"Bearer {key}"}
+        waits = []
+        for _ in range(aibait.FIRST_TRIES):
+            status, headers, body = fetch(door.port, "/v1/chat/completions", "POST", b'{"messages": []}', auth)
+            assert status == 503 and json.loads(body)["error"]["type"] == "upstream_capacity"
+            waits.append(int(dict(headers)["Retry-After"]))
+        assert waits == sorted(waits) and waits[0] < waits[-1] < 60
+        status, headers, body = fetch(door.port, "/v1/chat/completions", "POST", b'{"messages": []}', auth)
+        assert status == 429 and b"may retry after" in body and 60 < int(dict(headers)["Retry-After"]) <= 3600
+        usage = json.loads(fetch(door.port, "/v1/usage", headers=auth)[2])
+        assert usage["requests_left_this_hour"] == usage["rate_limit_requests_per_hour"] - aibait.FIRST_TRIES - 1
+        assert usage["spent_usd"] == 0.0                                  # nothing was ever answered, so nothing was spent
+        other = {"Authorization": f"Bearer {call(door.port, 'create_api_key')['key']}"}
+        assert fetch(door.port, "/v1/chat/completions", "POST", b"{}", other)[0] == 503   # each key has its own count
+    finally:
+        door.stop()
