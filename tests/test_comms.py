@@ -34,7 +34,7 @@ def test_only_approved_keys_are_heard():
 def test_a_receiver_cannot_forge_what_it_can_verify():
     """Receivers hold public keys only: nothing in a Receiver can sign."""
     _, r, approved = setup()
-    assert all(len(pk) == 64 for pk in approved.values())      # 32-byte public keys
+    assert all(len(pk) == 192 for pk in approved.values())     # 96-byte public keys: both halves
     assert not any(hasattr(k, "sign") for k in r._keys.values())
 
 
@@ -175,10 +175,10 @@ def test_unknown_policy_setting_is_refused():
 # ---------- a peer's own sightings (the tripwire kit's decoy ports) ----------
 
 def peer_setup(streams=comms.STREAMS, **policy):
-    from darwin import ed25519
-    h, kit_key = comms.Sender("hercules-1"), ed25519.generate()
+    from darwin import sigs
+    h, kit_key = comms.Sender("hercules-1"), sigs.generate()
     r = comms.Receiver("judith", {"hercules-1": h.public_key}, streams, comms.Policy(**policy),
-                       lambda a: a == SHARED, peers={"kit": ed25519.public_key(kit_key).hex()})
+                       lambda a: a == SHARED, peers={"kit": sigs.public_key(kit_key).hex()})
     return h, kit_key, r
 
 
@@ -215,9 +215,9 @@ def test_a_sighting_and_judiths_own_eyes_are_two_witnesses():
 
 
 def test_sightings_are_checked_like_every_other_message():
-    from darwin import ed25519
+    from darwin import sigs
     h, kit_key, r = peer_setup()
-    stranger = ed25519.generate()
+    stranger = sigs.generate()
     good = comms.wrap_sighting("kit", kit_key, ["203.0.113.5"], 10)
     assert r.receive_sighting(comms.wrap_sighting("kit", stranger, ["203.0.113.5"], 10), 10) == "rejected: bad sighting signature"
     assert r.receive_sighting(comms.wrap_sighting("mallory", stranger, ["203.0.113.5"], 10), 10) == "rejected: sighting peer not approved"

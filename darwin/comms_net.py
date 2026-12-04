@@ -20,9 +20,16 @@ receiver thought of it: accepted, rejected and malformed all look the same, so
 nothing a receiver knows flows back down the channel.
 
 Keys. `python -m darwin.comms_net key <folder>` makes this machine's key (if
-it has none) and prints the PUBLIC half. That half is what you copy into the
-other machines' settings. The private half stays in <folder>/comms_key,
-readable by its owner only, and is never sent anywhere.
+it has none) and prints the PUBLIC half (192 characters). That half is what you
+copy into the other machines' settings. The private half stays in
+<folder>/comms_key, readable by its owner only, and is never sent anywhere.
+
+Signatures. Every message carries two, Ed25519 and the hash-based SLH-DSA, and
+is accepted only if both are good (darwin/sigs.py). A signature is 50 KB and
+takes about 0.2 seconds to make, so signing is done on the sending thread, never
+while a visitor's request or an incoming message waits. A `comms_key` file from
+before this change still works, but its public half is different and longer:
+print it again and replace it in every receiver's settings.
 
 Settings block ("comms") used by the front door and the tripwire kit:
 
@@ -41,6 +48,10 @@ Settings block ("comms") used by the front door and the tripwire kit:
 Limits, stated plainly
   - Nothing is encrypted. Messages name visitor addresses; carry them over a
     private network, a VPN or TLS (put a web server in front of `listen`).
+    Signatures stop forgery, also by a quantum computer; they hide nothing.
+  - Checking a message costs a few milliseconds of processor time, so a
+    machine that is allowed to connect can keep a receiver busy with rubbish.
+    Keep allow_from narrow.
   - A sender whose message numbers are lost (the folder was wiped) must be
     given a new name and key, or receivers will take its restarted numbering
     for a sender telling two stories.
@@ -62,11 +73,11 @@ import urllib.error
 import urllib.request
 from http.server import ThreadingHTTPServer
 
-from darwin import comms, ed25519
+from darwin import comms, ed25519, sigs
 from darwin.httpbase import QuietHandler
 
 KEY_FILE, SEQ_FILE = "comms_key", "comms_seq.json"
-MAX_BODY = 256_000
+MAX_BODY = 512_000                 # a full intel message with its signature, or a relay carrying one
 PATH_MESSAGE, PATH_RELAY, PATH_SIGHTING = "/darwin/v1/message", "/darwin/v1/relay", "/darwin/v1/sighting"
 SIGHTING_REPEAT = 240.0            # seconds before the same address is reported to peers again
 RATE_PER_ADDRESS = 50.0            # messages a second one address may send (burst of twice that)
@@ -86,7 +97,7 @@ def load_key(folder, create=True) -> bytes:
     except FileNotFoundError:
         if not create:
             raise
-    secret = ed25519.generate()
+    secret = sigs.generate()
     os.makedirs(folder, exist_ok=True)
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "w") as f:
@@ -95,7 +106,7 @@ def load_key(folder, create=True) -> bytes:
 
 
 def public_hex(folder) -> str:
-    return ed25519.public_key(load_key(folder)).hex()
+    return sigs.public_key(load_key(folder)).hex()
 
 
 def load_sender(folder, sender_id) -> comms.Sender:
@@ -121,7 +132,10 @@ def load_sender(folder, sender_id) -> comms.Sender:
 # ---------- sending ----------
 
 class Courier:
-    """Posts messages to a set of receivers on a background thread. Never blocks the caller, never retries."""
+    """Posts messages to a set of receivers on a background thread. Never blocks the caller, never retries.
+
+    A message may be given as a function that returns it. The function is called on the courier's own
+    thread, so a slow step (signing) never holds up whoever handed the message over."""
 
     def __init__(self, timeout=5.0, max_queue=1000):
         self.timeout = timeout
@@ -131,26 +145,34 @@ class Courier:
         self._thread.start()
 
     def post(self, urls, path, message):
-        data = json.dumps(message).encode()
-        for url in urls:
-            try:
-                self._q.put_nowait((url.rstrip("/") + path, data))
-            except queue.Full:
-                self.failed += 1
+        targets = [url.rstrip("/") + path for url in urls]
+        if not targets:
+            return
+        try:
+            self._q.put_nowait((targets, message))
+        except queue.Full:
+            self.failed += len(targets)
 
     def _work(self):
         while True:
-            url, data = self._q.get()
+            targets, message = self._q.get()
             try:
-                req = urllib.request.Request(url, data=data, method="POST",
-                                             headers={"Content-Type": "application/json"})
-                with urllib.request.urlopen(req, timeout=self.timeout):
-                    pass
-                self.sent += 1
-            except (OSError, urllib.error.URLError, ValueError):
-                self.failed += 1
-            finally:
+                data = json.dumps(message() if callable(message) else message).encode()
+            except Exception as e:                        # a message that cannot be built is a lost message
+                print(f"darwin comms: could not prepare a message: {type(e).__name__}: {e}", file=sys.stderr)
+                self.failed += len(targets)
                 self._q.task_done()
+                continue
+            for url in targets:
+                try:
+                    req = urllib.request.Request(url, data=data, method="POST",
+                                                 headers={"Content-Type": "application/json"})
+                    with urllib.request.urlopen(req, timeout=self.timeout):
+                        pass
+                    self.sent += 1
+                except (OSError, urllib.error.URLError, ValueError):
+                    self.failed += 1
+            self._q.task_done()
 
     def drain(self, timeout=5.0):
         end = time.time() + timeout
@@ -234,8 +256,8 @@ class ReceiverNode:
                  clock=time.time):
         self.cfg = check_settings(cfg)
         self.name, self.folder, self.clock = name, folder, clock
-        self.secret = load_key(folder) if folder else ed25519.generate()
-        self.public_key = ed25519.public_key(self.secret).hex()
+        self.secret = load_key(folder) if folder else sigs.generate()
+        self.public_key = sigs.public_key(self.secret).hex()
         self.allow = _nets(self.cfg["allow_from"])
         self.peer_urls = [p["url"] for p in self.cfg["peers"].values()]
         self.receiver = comms.Receiver(
@@ -285,7 +307,8 @@ class ReceiverNode:
             if len(self._sighted) > 10_000:
                 self._sighted.clear()
             self._sighted[address] = now
-        self.courier.post(self.peer_urls, PATH_SIGHTING, comms.wrap_sighting(self.name, self.secret, [address], now))
+        self.courier.post(self.peer_urls, PATH_SIGHTING,
+                          lambda: comms.wrap_sighting(self.name, self.secret, [address], now))
         return True
 
     # -- the network side --
@@ -323,7 +346,8 @@ class ReceiverNode:
             verdict = self.receiver.receive(message, now)
             out = self.receiver.relay_out()
         for env in out:                                   # pass on what arrived directly, signed as ours
-            self.courier.post(self.peer_urls, PATH_RELAY, comms.wrap_relay(self.name, self.secret, env, now))
+            self.courier.post(self.peer_urls, PATH_RELAY,
+                              lambda env=env: comms.wrap_relay(self.name, self.secret, env, now))
         return verdict
 
     def tick(self):
@@ -435,8 +459,9 @@ def main(argv=None):
                  "Makes this machine's key in the folder (if it has none) and prints the public half.")
     print(public_hex(argv[1]))
     if ed25519.BACKEND == "pure":
-        print("Note: the `cryptography` package is not installed, so signatures use the slower built-in\n"
-              "code (see darwin/ed25519.py). Install it for anything beyond a trial.", file=sys.stderr)
+        print("Note: the `cryptography` package is not installed, so the Ed25519 half of each signature uses\n"
+              "the slower built-in code (see darwin/ed25519.py). Install it for anything beyond a trial.",
+              file=sys.stderr)
 
 
 if __name__ == "__main__":

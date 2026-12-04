@@ -75,6 +75,12 @@ sudo bash deploy/setup.sh
 Keys, settings and logs are kept. The services restart, so each decoy farm's running
 count of visitors begins again from zero; the logs of who visited are not affected.
 
+Two things in your settings files are brought up to date by the setup: a setting that
+did not exist when the file was written is added, and the public keys of this server's
+own plants are replaced with their current ones. (The update of 3 December 2026 made
+those keys longer, because every message on the channel is now signed twice. The plants
+would not start with the old ones.)
+
 ## What to expect
 
 - **Within hours:** probes of `/.env`, `/.git/config`, `/wp-login.php` and similar on

@@ -211,7 +211,7 @@ def run(root, procs):
     ports = {name: 9600 + 10 * i for i, name in enumerate(names)}
     J, V = door.node.receiver, kit.node.receiver
     j_url, v_url = f"http://127.0.0.1:{door.node.port}", f"http://127.0.0.1:{kit.node.port}"
-    print(f"Signatures: {comms_net.ed25519.BACKEND} back end. Three Hercules processes, Judith's front door, "
+    print(f"Signatures: {comms_net.sigs.NAME} (Ed25519 half: {comms_net.ed25519.BACKEND} back end). Three Hercules processes, Judith's front door, "
           f"and the tripwire kit as Venus.\n")
 
     # ----- 0. an ordinary quiet stretch -----
@@ -227,7 +227,7 @@ def run(root, procs):
     captured = next(body for path, body in reversed(wires["hercules-1"]["judith"].carried))
     forged = comms.Sender("hercules-1").surge(time.time())            # right name, wrong key
     tampered = dict(json.loads(captured), payload={"targets": ["everything"]})
-    stranger = comms.wrap_relay("venus", comms_net.ed25519.generate(), comms.Sender("hercules-2").surge(time.time()),
+    stranger = comms.wrap_relay("venus", comms_net.sigs.generate(), comms.Sender("hercules-2").surge(time.time()),
                                 time.time())
     before = sum(J.rejected.values())
     replies = [post(j_url, comms_net.PATH_MESSAGE, m) for m in (b"not json at all", forged, tampered, captured)]

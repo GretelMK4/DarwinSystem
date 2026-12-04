@@ -475,7 +475,9 @@ site-wide rule for many-address swarms could not fire in a two-minute trial.
 **Phase 3 channel connected (1 December 2026).** `darwin/comms_net.py` carries the
 channel over HTTP; `darwin/ed25519.py` makes the signatures with nothing installed;
 `darwin/hercules/run.py` runs a decoy farm on its own. Judith's front door and the
-tripwire kit (as Venus) are receivers that pass each other what they receive. Command:
+tripwire kit (as Venus) are receivers that pass each other what they receive. (Since
+3 December 2026 every message also carries a hash-based signature; see
+[PHASE3.md](PHASE3.md).) Command:
 `python -m simulations.comms.live` (three Hercules processes, the front door and the
 kit over real HTTP on one machine; timings shortened to a heartbeat a second).
 
