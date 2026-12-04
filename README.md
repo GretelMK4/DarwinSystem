@@ -64,7 +64,7 @@ Be clear about this before you rely on anything here.
 | Signed intel (`darwin/intel.py`) | Working: HMAC-SHA256 envelopes with replay protection; optional per-plant keys, messages addressed to one receiver, reports that expire and can need two plants to agree, fake keys a receiver can check |
 | **Tripwire kit** (`darwin/tripwire/`, `darwin/alerts.py`) | Working, installable: decoy files, a decoy sign-in server, alerts by email or webhook. Tested on Linux in a simulated trial only. [Guide](docs/TRIPWIRE.md) |
 | **Judith's front door** (`darwin/judith/frontdoor.py`) | Working: a pass-through proxy for an existing website with bait paths, optional AI gateway bait (a fake model gateway and MCP endpoint that hand out fake keys), the Spider in alert-only mode, alerts and a daily summary. Tested against a simulated site only. [Guide](docs/FRONTDOOR.md) |
-| **Protected communication, phase 3** (`darwin/comms.py`, `darwin/comms_net.py`, `darwin/ed25519.py`) | Working between processes on one machine: a key pair per Hercules, heartbeats, two-witness rule, signed relays between Judith's front door and the tripwire kit, and the kit's decoy-port touches counted as a witness. Never run across a real network. [Design and results](docs/PHASE3.md) |
+| **Protected communication, phase 3** (`darwin/comms.py`, `darwin/comms_net.py`, `darwin/sigs.py`, `darwin/ed25519.py`, `darwin/slhdsa.py`) | Working between processes on one machine: a key pair per Hercules, two signatures on every message (Ed25519 and the hash-based, quantum-resistant SLH-DSA; both required), heartbeats, two-witness rule, signed relays between Judith's front door and the tripwire kit, and the kit's decoy-port touches counted as a witness. Never run across a real network. [Design and results](docs/PHASE3.md) |
 | Test server (`deploy/`) | One script that sets the whole system up on a small rented Ubuntu server, and a report tool. Tested in a container; not yet run on a real server. [Guide](docs/TESTSERVER.md) |
 | Hercules runner (`darwin/hercules/run.py`) | Working: runs a decoy farm on its own and reports to its receivers over the phase 3 channel |
 | Crawler verification (`darwin/crawlers.py`) | Working, but tested only with fake DNS, never against live search-engine traffic |
@@ -129,7 +129,8 @@ darwin/
   venus/       flytrap_model.py, decoy_apps_model.py   (models only)
   tripwire/    files.py, decoy.py, kit.py   (the installable kit)
   alerts.py    email, webhook and log alerts for people
-  comms.py, comms_net.py, ed25519.py   the phase 3 channel between the plants
+  comms.py, comms_net.py               the phase 3 channel between the plants
+  sigs.py, ed25519.py, slhdsa.py       its signature: Ed25519 and hash-based SLH-DSA, both required
   intel.py     the older signed link, still used by the demonstration shop
   crawlers.py  verified search-crawler protection
 simulations/
@@ -262,7 +263,8 @@ What phase 2 still owes before it can be called finished:
 
 **Phase 3: protected communication.** Messages between the plants that cannot be forged,
 replayed, read or silenced. Done: a key pair per Hercules, so receivers hold nothing
-that can forge; a two-witness rule; heartbeats and numbering, so blocking and silence
+that can forge; two signatures on every message, one of them hash-based, so a quantum
+computer that breaks today's signatures still cannot forge one; a two-witness rule; heartbeats and numbering, so blocking and silence
 are noticed; Judith's front door and the tripwire kit passing each other what they
 receive and catching a sender that tells them different things; the tripwire kit
 telling Judith which addresses touched its decoy ports, as one more witness. Still owed: a run

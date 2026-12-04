@@ -12,9 +12,12 @@ pair (private halves never leave their own folder), then writes:
     <state>/hercules-2/config.json
 
 Existing settings files are left alone unless --force is given, so your own edits
-(an alert email address, a changed limit) survive a second run. One thing is added
-to an existing file: a setting that did not exist when the file was written (the
-front door's AI gateway bait). A setting you have already chosen is never changed.
+(an alert email address, a changed limit) survive a second run. Two things are
+changed in an existing file. A setting that did not exist when the file was written
+is added (the front door's AI gateway bait); one you have already chosen is never
+changed. And the public keys of this server's own plants are brought up to date,
+because they are not a choice: they follow from each plant's key file, and they
+became longer when the channel began signing every message twice.
 
 Ports. Public: 80 (nginx, set up by setup.sh), 8080-8081 and 8888-8889 (decoy farms),
 8000, 2222, 3389, 5900 (the kit's decoy sign-in page and ports). This machine only:
@@ -47,7 +50,7 @@ def write(folder, cfg, force, add=None):
             if add(kept):
                 with open(path, "w", encoding="utf-8") as f:
                     json.dump(kept, f, indent=2)
-                print(f"updated {path} (new settings added, yours kept)")
+                print(f"updated {path} (new settings and current keys put in, yours kept)")
                 return
         print(f"kept    {path}")
         return
@@ -66,19 +69,33 @@ def main(state, share, force=False):
     senders = {n: public[n] for n in FARMS}
     local = "http://127.0.0.1:%d"
 
+    def current_keys(kept):
+        """Put this server's plants' current public keys into a kept settings file. True if any changed."""
+        comms = kept.get("comms")
+        if not isinstance(comms, dict):
+            return False
+        changed = False
+        for name, key in (comms.get("senders") or {}).items():
+            if name in senders and key != senders[name]:
+                comms["senders"][name], changed = senders[name], True
+        for name, peer in (comms.get("peers") or {}).items():
+            if name in public and isinstance(peer, dict) and peer.get("public_key") != public[name]:
+                peer["public_key"], changed = public[name], True
+        return changed
+
     door = frontdoor.default_config(local % SITE_PORT, "test-site", port=FRONTDOOR_PORT)
     door["trusted_proxies"] = ["127.0.0.1"]
     door["bait"]["ai"] = list(aibait.PATHS)
 
-    def add_ai_bait(kept):
-        if "ai" in kept.setdefault("bait", {}):
-            return False
-        kept["bait"]["ai"] = list(aibait.PATHS)
-        return True
+    def bring_door_up_to_date(kept):
+        changed = current_keys(kept)
+        if "ai" not in kept.setdefault("bait", {}):
+            kept["bait"]["ai"], changed = list(aibait.PATHS), True
+        return changed
 
     door["comms"] = {"listen": {"host": "127.0.0.1", "port": CHANNEL["frontdoor"]}, "senders": senders,
                      "peers": {"tripwire": {"url": local % CHANNEL["tripwire"], "public_key": public["tripwire"]}}}
-    write(folders["frontdoor"], frontdoor.check_config(door), force, add_ai_bait)
+    write(folders["frontdoor"], frontdoor.check_config(door), force, bring_door_up_to_date)
 
     folders_to_watch = sorted(os.path.join(share, d) for d in os.listdir(share)
                               if os.path.isdir(os.path.join(share, d)))
@@ -87,7 +104,7 @@ def main(state, share, force=False):
     kit["decoy"]["brand"] = "Ostrelby Staff Portal"
     kit["comms"] = {"listen": {"host": "127.0.0.1", "port": CHANNEL["tripwire"]}, "senders": senders,
                     "peers": {"frontdoor": {"url": local % CHANNEL["frontdoor"], "public_key": public["frontdoor"]}}}
-    write(folders["tripwire"], kit, force)
+    write(folders["tripwire"], kit, force, current_keys)
 
     for i, (name, port) in enumerate(FARMS.items()):
         cfg = hercules_run.default_config(name)

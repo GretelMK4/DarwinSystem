@@ -8,7 +8,7 @@ import time
 
 import pytest
 
-from darwin import alerts, comms, comms_net, ed25519
+from darwin import alerts, comms, comms_net, sigs
 from darwin.hercules import run as hercules_run
 from darwin.judith import frontdoor
 from darwin.judith import pitcher as ts
@@ -52,7 +52,7 @@ def wait(condition, seconds=5.0):
 def test_key_is_made_once_private_and_stable(tmp_path):
     folder = str(tmp_path / "h1")
     first = comms_net.public_hex(folder)
-    assert comms_net.public_hex(folder) == first and len(first) == 64
+    assert comms_net.public_hex(folder) == first and len(first) == 192
     assert os.stat(os.path.join(folder, comms_net.KEY_FILE)).st_mode & 0o077 == 0
     assert comms_net.public_hex(str(tmp_path / "h2")) != first
 
@@ -101,8 +101,8 @@ def test_several_lost_messages_are_one_flag():
 
 
 def test_relays_must_be_signed_by_an_approved_peer():
-    h, venus_key, stranger = comms.Sender("hercules-1"), ed25519.generate(), ed25519.generate()
-    r = comms.Receiver("judith", {"hercules-1": h.public_key}, peers={"venus": ed25519.public_key(venus_key).hex()})
+    h, venus_key, stranger = comms.Sender("hercules-1"), sigs.generate(), sigs.generate()
+    r = comms.Receiver("judith", {"hercules-1": h.public_key}, peers={"venus": sigs.public_key(venus_key).hex()})
     env = h.surge(10)
     assert r.receive_relay(comms.wrap_relay("venus", stranger, env, 10), 10) == "rejected: bad relay signature"
     assert r.receive_relay(comms.wrap_relay("mallory", stranger, env, 10), 10) == "rejected: relay not approved"
@@ -181,7 +181,9 @@ def test_a_flood_from_one_address_is_cut_off(node):
 
 
 def test_settings_are_checked():
-    good = "ab" * 32
+    good = "ab" * 96
+    with pytest.raises(ValueError, match="before the channel signed every message twice"):
+        comms_net.check_settings({"senders": {"h": "ab" * 32}})          # a key from the Ed25519-only channel
     for bad in ({"listen": {"port": "x"}}, {"senders": {"h": "short"}}, {"allow_from": ["nonsense"]},
                 {"peers": {"v": {"url": "ftp://x", "public_key": good}}}, {"peers": {"v": {"url": "http://x"}}},
                 {"policy": {"no_such_setting": 1}}):
@@ -399,7 +401,7 @@ def test_sightings_are_not_sent_when_switched_off_or_from_ignored_addresses(tmp_
     assert comms_net.check_settings({})["share_sightings"] is True
     with pytest.raises(ValueError):
         comms_net.check_settings({"share_sightings": "yes"})
-    peers = {"judith": {"url": "http://127.0.0.1:9", "public_key": "00" * 32}}
+    peers = {"judith": {"url": "http://127.0.0.1:9", "public_key": "00" * 96}}
     quiet = comms_net.ReceiverNode("kit", None, {"peers": peers, "share_sightings": False})
     assert not quiet.report_sighting("203.0.113.5")
     alone = comms_net.ReceiverNode("kit", None, {})                       # no peers: nobody to tell

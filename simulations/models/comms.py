@@ -7,7 +7,12 @@ comparison, the same abuse is run against the v0.1 channel (darwin/intel.py:
 one shared key, Hercules to Judith only, every valid message acted on in full,
 intel seals that never expire).
 
-The cryptography is real (Ed25519 signatures are made and checked). The
+Signatures are made and checked, but by default only the Ed25519 half of each one:
+this model is about the channel's rules (who is believed, what is noticed), it sends
+tens of thousands of messages, and the hash-based half takes 0.2 seconds a message,
+which would turn minutes into hours. `--both-signatures` uses the channel's real,
+two-part signature; give it a small number of trials. The live trial
+(simulations/comms/live.py) and the tests always use the real one. The
 network, the clock and the attackers are simulated. Everything is counted,
 nothing is estimated: there are no probabilities here except which Hercules
 sites a swarm happens to hit, and random message loss in the last scenario.
@@ -15,14 +20,14 @@ sites a swarm happens to hit, and random message loss in the last scenario.
 What "innocent" means here: an identity (address + User-Agent) that belongs to
 a real shopper and never touched a decoy.
 
-Usage: python -m simulations.models.comms [trials]
+Usage: python -m simulations.models.comms [trials] [--both-signatures]
 """
 import json
 import random
 import sys
 
 
-from darwin import comms, intel
+from darwin import comms, ed25519, intel, sigs
 from simulations import common
 
 N_HERCULES = 5
@@ -417,7 +422,28 @@ def summarise(rows):
     return out
 
 
-def main(trials=50):
+def ed25519_half_only():
+    """For this model only: sign and check with the Ed25519 half of the channel's signature, so that many
+    runs finish in minutes. Keys and every rule of the channel are unchanged. Nothing in the darwin
+    package can do this; it is done here, to this one process, and said in the output."""
+    def sign(secret, message):
+        ed_secret, _, public = sigs._keys(secret)
+        return ed25519.sign(ed_secret, sigs._bound(public, message))
+
+    def verify(public, message, signature):
+        return (len(public) == sigs.PUBLIC_BYTES and len(signature) == 64
+                and ed25519.verify(public[:32], sigs._bound(public, message), signature))
+
+    sigs.sign, sigs.verify, sigs.SIGNATURE_BYTES = sign, verify, 64
+
+
+def main(trials=50, both_signatures=False):
+    if both_signatures:
+        print(f"Signatures: {sigs.NAME}, both halves on every message.\n")
+    else:
+        ed25519_half_only()
+        print("Signatures: the Ed25519 half only, to keep this model quick (see the top of this file). "
+              "The channel itself always requires both.\n")
     results = {}
     for title, fn, designs in SCENARIOS:
         print(f"\n== {title}")
@@ -437,4 +463,5 @@ def main(trials=50):
 
 
 if __name__ == "__main__":
-    main(int(sys.argv[1]) if len(sys.argv) > 1 else 50)
+    numbers = [a for a in sys.argv[1:] if not a.startswith("--")]
+    main(int(numbers[0]) if numbers else 50, "--both-signatures" in sys.argv)

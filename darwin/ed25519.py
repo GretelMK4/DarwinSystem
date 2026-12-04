@@ -25,8 +25,10 @@ Two back ends, chosen automatically (BACKEND says which):
                    the key. Checking signatures involves no secret, so
                    receivers are not affected.
 
-This is the only cryptography in the project that is not a call into the
-standard library, and it has not had an outside review.
+The channel never uses this alone: every message also carries a hash-based
+signature, and both must be good (darwin/sigs.py). This code and darwin/slhdsa.py
+are the only cryptography in the project that is not a call into the standard
+library, and neither has had an outside review.
 """
 import hashlib
 import os

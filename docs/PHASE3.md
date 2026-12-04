@@ -28,9 +28,13 @@ uses the older link (`darwin/intel.py`). Nothing extra needs installing.
      unchanged, and never pass on something that was itself passed on. Each checks the
      Hercules signature herself. Comparing the two views exposes a sender that told
      them different things and a receiver whose own channel is being cut.
-  4. **Public-key signatures** (Ed25519). `darwin/ed25519.py` does them with nothing
-     installed, and uses the `cryptography` package when it is present, which is faster
-     and safer against timing attacks. Install it for anything beyond a trial.
+  4. **Two public-key signatures on every message, both required** (`darwin/sigs.py`).
+     One is Ed25519. The other is SLH-DSA, a hash-based signature that no known quantum
+     attack touches, at the highest security level in its standard. A message is
+     accepted only if both are good, so forging one takes breaking both. See
+     [The signatures](#the-signatures) below. Nothing needs installing; the
+     `cryptography` package, when present, makes the Ed25519 half faster and safer
+     against timing attacks.
   5. **Intel is bounded**, because Hercules reports what attackers choose to show it.
      Seals earned from intel expire after an hour. On an address the owner has marked
      as shared by many people, intel only puts a visitor on a watch list. One sender
@@ -88,14 +92,65 @@ and in each Hercules' `config.json`:
 `python -m darwin.hercules.run run ~/hercules` starts the farm. Messages are signed
 but not secret: keep these addresses on a private network or behind TLS.
 
+A public key is 192 characters. One of 64 characters is from before every message was
+signed twice (3 December 2026) and is refused with a message saying so: print the
+plant's key again and replace it in every receiver's settings. The private key file
+itself does not need replacing.
+
+## The signatures
+
+Every message, every relay and every sighting carries two signatures over the same
+bytes, and a receiver accepts it only if **both** are good.
+
+| | Ed25519 | SLH-DSA-SHA2-256f | Together |
+|---|---|---|---|
+| Rests on | a problem a large quantum computer could solve | SHA-2 only | |
+| Standard | RFC 8032 | FIPS 205, security category 5 (the highest) | |
+| Public key | 32 bytes | 64 bytes | 96 bytes (192 characters) |
+| Signature | 64 bytes | 49,856 bytes | 49,920 bytes |
+| To sign | well under a millisecond | about 0.2 seconds | about 0.2 seconds |
+| To check | well under a millisecond | about 5 milliseconds | about 5 milliseconds |
+
+(Times are for the built-in code on one ordinary processor core.)
+
+- **Why both.** The hash-based half is the one a quantum computer cannot break. It is
+  also new code here that nobody outside the project has reviewed. With both required,
+  a fault in the new half cannot make the channel weaker than Ed25519 alone was, and
+  the channel stays unforgeable if Ed25519 falls, provided the new half is right.
+- **Why this kind.** SLH-DSA is stateless. The other hash-based family (LMS, XMSS)
+  keeps a counter and breaks completely if a counter value is ever used twice, which a
+  restored backup or a copied folder will do. This project already asks people to
+  handle one such counter with care (the message numbers); it should not hang its
+  signatures on another.
+- **One secret, two keys.** The 32-byte secret in a plant's `comms_key` file is a seed.
+  Each half's key is derived from it under its own label. Both halves sign a label, the
+  signer's whole public key and the message, so the halves of one plant's signature
+  cannot be combined with another's.
+- **No way back.** Messages are version 2. A receiver refuses version 1 (one Ed25519
+  signature) outright; there is no setting that accepts it.
+- **Checked against NIST's examples.** `darwin/slhdsa.py` reproduces NIST's published
+  key generation, signing and verification examples byte for byte: all of them for the
+  three fast SHA-2 parameter sets, and a sample for the three small ones. A sample is
+  kept in `tests/data/` and run with the tests.
+- **What it costs.** A farm signs one heartbeat every 30 seconds, and each receiver
+  signs one relay per warning it hears. On the test server (two farms, two receivers)
+  that is six signatures, about one second of one processor core, every 30 seconds
+  (more on a slow rented core). Signing is done on
+  the sending thread, never while a visitor's request or an incoming message waits.
+- **What it does not do.** It does not hide anything: messages are still readable by
+  whoever can see the network. It protects against forging, now and against a future
+  quantum computer. And a key stolen from a machine is as good to a thief as before.
+
 ## The live trial
 
 `python -m simulations.comms.live` (about a minute and a half). Three Hercules farms as
 separate processes, the front door in front of a pretend site, and the tripwire kit,
 all talking over real HTTP on one machine, with a "wire" between each pair that the
 trial can cut. The channel's timings were shortened (a heartbeat a second, silence
-after five). Run on 1 December 2026, with the `cryptography` back end and again with
-the built-in one: 8 of 8 steps as expected both times.
+after five). Run on 1 December 2026, and again on 3 December 2026 after every message
+began carrying two signatures, each time with the `cryptography` back end and with the
+built-in one: 8 of 8 steps as expected every time. The times below are from the
+3 December runs (two processor cores).
 
 | Step | What happened |
 |---|---|
@@ -103,10 +158,18 @@ the built-in one: 8 of 8 steps as expected both times.
 | Outsider with no key: nonsense, a forged warning, an altered message, a replay, a forged relay | All ignored. Every reply was the same empty answer, so nothing is learned from them |
 | **One stolen key**: a forged sweep warning and 500 innocent visitors named | No sweep alert; 0 of 500 treated as reported. People were told the sender's numbering had jumped and that it named too many visitors |
 | A lone bot visits one decoy farm, then the real site, then explores Judith's bait | No alert on the farm's word alone. Alert, naming the visitor, once Judith had seen it herself |
-| **A real sweep**: 30 bots work through two farms, one then visits the real site | Both receivers told a person within a second. The bot was recognised on arrival. The kit, now armed, raised a critical alert for one deleted decoy file |
-| A network attacker cuts the path from one farm to Judith | Judith kept receiving that farm's warnings through the kit, and told a person the direct path was dropping messages (2.5 s) and had gone quiet (4.5 s) |
-| The stolen key sends Judith and the kit different messages under one number | Each learned of the other copy through the relay. Both stopped believing that sender and told a person at once |
-| A farm's process is killed | Both receivers told a person after five missed heartbeats (4.9 s) |
+| **A real sweep**: 30 bots work through two farms, one then visits the real site | Both receivers told a person within three seconds (2.5 to 2.9 s). The bot was recognised on arrival. The kit, now armed, raised a critical alert for one deleted decoy file |
+| A network attacker cuts the path from one farm to Judith | Judith kept receiving that farm's warnings through the kit, and told a person the direct path was dropping messages (6.1 to 7.5 s) and had gone quiet (4.5 to 5.4 s) |
+| The stolen key sends Judith and the kit different messages under one number | Each learned of the other copy through the relay. Both stopped believing that sender and told a person (the kit after about 3 s, Judith after about 6 s) |
+| A farm's process is killed | Both receivers told a person after five missed heartbeats (5.3 to 5.6 s) |
+
+The two-signature channel is slower in this trial than the Ed25519 one was (the sweep
+alert took under a second before, and the relayed copies arrived at once). The trial
+sends a heartbeat a second from three farms, and every one is signed by its farm and
+again by each receiver that relays it, so the five processes spend most of two
+processor cores signing and relays queue for a few seconds. At the real setting, one
+heartbeat every 30 seconds, signing uses a few percent of one core and nothing queues.
+A deployment with many more farms per receiver would feel this cost sooner.
 
 The first run of this trial found a real fault. The stolen key's messages used numbers
 far ahead of the genuine ones, the receiver reported every skipped number as a lost
@@ -117,9 +180,13 @@ once per sender, not once each.
 
 ## The model
 
-`python -m simulations.models.comms` (50 runs per row; a few minutes)
+`python -m simulations.models.comms` (50 runs per row; several minutes)
 
-Five Hercules sites, Judith and Venus. The signatures are real; the network, clock and
+Five Hercules sites, Judith and Venus. Signatures are made and checked, but by default
+only the Ed25519 half of each: this model is about the channel's rules, it sends tens
+of thousands of messages, and the hash-based half would turn minutes into hours.
+`--both-signatures` uses the real two-part signature (give it a small number of
+runs). The live trial above and the tests always use both. The network, clock and
 attackers are simulated. Each scenario is one way to abuse the channel, run against the
 v0.1 channel and the new one. Results are counts, not estimates.
 
@@ -189,9 +256,15 @@ What 2 / 2 does not fix:
   and restart it.
 - A sender that loses its message numbers (its folder is wiped) must be given a new
   name and key; otherwise receivers take its restart for a sender telling two stories.
-- The signature code in `darwin/ed25519.py` matches the standard's examples and the
-  `cryptography` package on every case tried, but it has had no outside review, and
-  the built-in signer's timing depends on the key.
+- Outside review of the signature code. `darwin/ed25519.py` matches the standard's
+  examples and the `cryptography` package on every case tried, and `darwin/slhdsa.py`
+  matches NIST's examples, but neither has been read by anyone outside the project.
+  The built-in Ed25519 signer's timing depends on the key; the hash-based signer's
+  timing has not been studied.
+- A receiver spends about five milliseconds checking each message that carries a good
+  Ed25519 signature, and almost nothing on one that does not. Whoever could forge
+  Ed25519 signatures (a quantum computer) could not get a message accepted, but could
+  make a receiver work. The per-address rate limit and `allow_from` bound this.
 - The demonstration shop is not on this channel.
 - The kit's sightings are a witness, so a stolen kit key together with one stolen
   Hercules key can get visitors reported, as two stolen Hercules keys can. A kit names
@@ -200,7 +273,9 @@ What 2 / 2 does not fix:
   kit's decoy ports are touched all day, so with sightings on, any scanner that also
   visits one decoy farm is reported when it reaches the site. That is accurate, and on
   a busy address it is frequent.
-- Encryption. Messages are signed, not secret.
+- Encryption. Messages are signed, not secret, and the quantum-resistant signature
+  does not change that. If the channel is ever encrypted, the key exchange will need
+  its own quantum-resistant method; a signature does not provide one.
 - An attacker who controls the clock of a receiver.
 - Whether several Hercules sites are truly independent. Sites that share a host or an
   operator share their fate, and a quorum of them proves little.

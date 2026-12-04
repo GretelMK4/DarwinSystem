@@ -10,7 +10,7 @@ The design
   One-way channels. A Hercules only sends; Judith and Venus only receive from
   Hercules. Nothing flows back, so a compromised receiver cannot reach a sender.
 
-  A key per Hercules. Every Hercules signs with its own Ed25519 private key.
+  A key per Hercules. Every Hercules signs with its own private key.
   Receivers hold only the PUBLIC keys of the senders they approve. Whoever
   breaks into a receiver cannot forge a single message, and a stolen Hercules
   key forges that one Hercules and no other.
@@ -38,8 +38,10 @@ The design
      a sender that told them different things under the same number, and a
      receiver whose own channel is being cut.
 
-  4. Public-key signatures (Ed25519, see darwin/ed25519.py: it works with
-     nothing installed and uses the `cryptography` package when present).
+  4. Public-key signatures, two on every message and both required
+     (darwin/sigs.py): Ed25519, and the hash-based SLH-DSA-SHA2-256f, which
+     no known quantum attack touches. Forging a message takes breaking both.
+     It works with nothing installed.
 
   5. Hercules reports what attackers choose to show it, so intel is bounded:
      seals earned from intel alone expire; on an address the owner has marked
@@ -83,7 +85,10 @@ import collections
 import hashlib
 import json
 
-from darwin import ed25519
+import base64
+import binascii
+
+from darwin import sigs
 
 STREAMS = ("warning", "intel")
 KINDS = {"surge": "warning", "heartbeat": "warning", "intel": "intel"}
@@ -92,6 +97,21 @@ MAX_GAP = 50                      # a jump in the numbering larger than this is 
 MAX_TOKENS = 100_000              # fake keys remembered
 MAX_PER_MESSAGE = 500             # identities or fake keys read from one message
 MAX_SIGHTINGS = 50                # addresses read from one sighting
+VERSION = 2                       # 2: two signatures on every message (darwin/sigs.py). 1 (Ed25519 alone) is refused.
+
+
+def _encode(signature: bytes) -> str:
+    return base64.b64encode(signature).decode()
+
+
+def _decode(text) -> bytes:
+    """A signature from a message. Raises ValueError unless it is base64 of exactly the right length."""
+    if not isinstance(text, str) or len(text) != 4 * ((sigs.SIGNATURE_BYTES + 2) // 3):
+        raise ValueError("not a signature")
+    try:
+        return base64.b64decode(text, validate=True)
+    except binascii.Error:
+        raise ValueError("not a signature")
 
 
 def _canonical(env) -> bytes:
@@ -107,7 +127,7 @@ def wrap_relay(name, secret, env, now) -> dict:
     """A receiver passing an original message to its peer: {"relay", "ts", "env", "sig"}, signed by the relayer."""
     body = json.dumps({"relay": name, "ts": float(now), "digest": digest(env)}, sort_keys=True,
                       separators=(",", ":")).encode()
-    return {"relay": name, "ts": float(now), "env": env, "sig": ed25519.sign(secret, body).hex()}
+    return {"relay": name, "ts": float(now), "env": env, "sig": _encode(sigs.sign(secret, body))}
 
 
 def _sighting_body(name, ts, addresses) -> bytes:
@@ -119,21 +139,21 @@ def wrap_sighting(name, secret, addresses, now) -> dict:
     """A peer telling Judith which addresses touched its own decoys: {"sighting", "ts", "addresses", "sig"}."""
     addresses = sorted({str(a) for a in addresses})[:MAX_SIGHTINGS]
     return {"sighting": name, "ts": float(now), "addresses": addresses,
-            "sig": ed25519.sign(secret, _sighting_body(name, now, addresses)).hex()}
+            "sig": _encode(sigs.sign(secret, _sighting_body(name, now, addresses)))}
 
 
 class Sender:
     """One Hercules: its own key, its own message numbers.
 
-    `secret` is the 32-byte Ed25519 key (a new one is made if omitted). `seq` restores the message
+    `secret` is the 32-byte channel secret (a new one is made if omitted). `seq` restores the message
     numbers after a restart and `on_seq(numbers)` is called whenever they change, so they can be saved:
     a sender that starts again from 1 would repeat numbers it has already used, which receivers treat
     as telling two stories."""
 
     def __init__(self, sender_id, secret=None, seq=None, on_seq=None):
         self.id = sender_id
-        self._secret = secret or ed25519.generate()
-        self._public = ed25519.public_key(self._secret)
+        self._secret = secret or sigs.generate()
+        self._public = sigs.public_key(self._secret)
         self._seq = {s: int((seq or {}).get(s, 0)) for s in STREAMS}
         self._on_seq = on_seq
 
@@ -148,9 +168,9 @@ class Sender:
             seq = self._seq[stream]
             if self._on_seq:
                 self._on_seq(dict(self._seq))
-        env = {"v": 1, "sender": self.id, "stream": stream, "seq": seq, "ts": float(now),
+        env = {"v": VERSION, "sender": self.id, "stream": stream, "seq": seq, "ts": float(now),
                "kind": kind, "payload": payload}
-        env["sig"] = ed25519.sign(self._secret, _canonical(env)).hex()
+        env["sig"] = _encode(sigs.sign(self._secret, _canonical(env)))
         return env
 
     def surge(self, now, targets=()):
@@ -238,8 +258,11 @@ class Receiver:
             raw = bytes.fromhex(hex_key)
         except (TypeError, ValueError):
             raw = b""
-        if len(raw) != 32:
-            raise ValueError("a public key is 64 hexadecimal characters")
+        if len(raw) == 32:
+            raise ValueError("this is a public key from before the channel signed every message twice. Print "
+                             "the plant's new key with `python -m darwin.comms_net key <folder>` and use that")
+        if len(raw) != sigs.PUBLIC_BYTES:
+            raise ValueError(f"a public key is {2 * sigs.PUBLIC_BYTES} hexadecimal characters")
         return raw
 
     # ---------- bookkeeping ----------
@@ -269,9 +292,9 @@ class Receiver:
             self.started = now
         try:
             sender, stream, seq, ts, kind = env["sender"], env["stream"], env["seq"], float(env["ts"]), env["kind"]
-            payload, sig = env["payload"], bytes.fromhex(env["sig"])
+            payload, sig = env["payload"], _decode(env["sig"])
             if not (isinstance(seq, int) and not isinstance(seq, bool) and seq > 0 and isinstance(payload, dict)
-                    and isinstance(sender, str) and isinstance(kind, str) and env["v"] == 1):
+                    and isinstance(sender, str) and isinstance(kind, str) and env["v"] == VERSION):
                 raise ValueError
         except (KeyError, TypeError, ValueError):
             return self._reject("malformed")
@@ -284,7 +307,8 @@ class Receiver:
             return self._reject("stale")
         d = digest(env)
         known, _, known_sig = self._seen.get((sender, stream, seq), (None, 0, None))
-        if not (known == d and known_sig == sig) and not ed25519.verify(key, _canonical(env), sig):
+        sig_mark = hashlib.sha256(sig).digest()         # a signature is 50 KB: remember its fingerprint
+        if not (known == d and known_sig == sig_mark) and not sigs.verify(key, _canonical(env), sig):
             return self._reject("bad signature")      # (an exact repeat, signature included, was checked before)
 
         if known is not None:
@@ -297,7 +321,7 @@ class Receiver:
                 self._relay_only.pop((sender, stream, seq), None)
                 self._last_direct[sender] = now
             return "duplicate"
-        self._seen[(sender, stream, seq)] = (d, ts, sig)
+        self._seen[(sender, stream, seq)] = (d, ts, sig_mark)
         self._track_numbers(sender, stream, seq, now, relayed_by)
         if relayed_by is None:
             self._last_direct[sender] = now
@@ -373,7 +397,7 @@ class Receiver:
         signature good; then the original message inside is judged exactly as if it had come directly,
         except that it is marked as relayed."""
         try:
-            name, ts, env, sig = wrapper["relay"], float(wrapper["ts"]), wrapper["env"], bytes.fromhex(wrapper["sig"])
+            name, ts, env, sig = wrapper["relay"], float(wrapper["ts"]), wrapper["env"], _decode(wrapper["sig"])
             if not isinstance(env, dict) or not isinstance(name, str):
                 raise ValueError
             body = json.dumps({"relay": name, "ts": ts, "digest": digest(env)}, sort_keys=True,
@@ -385,7 +409,7 @@ class Receiver:
             return self._reject("relay not approved")
         if abs(now - ts) > self.policy.max_age:
             return self._reject("stale relay")
-        if not ed25519.verify(key, body, sig):
+        if not sigs.verify(key, body, sig):
             return self._reject("bad relay signature")
         return self.receive(env, now, relayed_by=name)
 
@@ -396,7 +420,7 @@ class Receiver:
         p = self.policy
         try:
             name, ts, addresses = wrapper["sighting"], float(wrapper["ts"]), wrapper["addresses"]
-            sig = bytes.fromhex(wrapper["sig"])
+            sig = _decode(wrapper["sig"])
             if not (isinstance(name, str) and isinstance(addresses, list) and 0 < len(addresses) <= MAX_SIGHTINGS
                     and all(isinstance(a, str) and 0 < len(a) <= 64 and "|" not in a for a in addresses)):
                 raise ValueError
@@ -409,11 +433,12 @@ class Receiver:
             return self._reject("sighting peer not approved")
         if abs(now - ts) > p.max_age:
             return self._reject("stale sighting")
-        if sig in self._sightings:
+        sig_mark = hashlib.sha256(sig).digest()
+        if sig_mark in self._sightings:
             return "duplicate"
-        if not ed25519.verify(key, _sighting_body(name, ts, addresses), sig):
+        if not sigs.verify(key, _sighting_body(name, ts, addresses), sig):
             return self._reject("bad sighting signature")
-        self._sightings[sig] = ts
+        self._sightings[sig_mark] = ts
         named = self._peer_named[name]
         while named and now - named[0] > 3600.0:
             named.popleft()
