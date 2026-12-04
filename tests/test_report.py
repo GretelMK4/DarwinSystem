@@ -1,0 +1,121 @@
+"""The test server's report (deploy/report.py): what it counts, and from which files."""
+import gzip
+import importlib.util
+import json
+import os
+import time
+
+import pytest
+
+from darwin.hercules import run as hercules_run
+from darwin.hercules.honeyfarm import Hercules
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+@pytest.fixture
+def report(tmp_path, monkeypatch):
+    spec = importlib.util.spec_from_file_location("darwin_report", os.path.join(HERE, "..", "deploy", "report.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    monkeypatch.setattr(module, "STATE", str(tmp_path / "state"))
+    monkeypatch.setattr(module, "ACCESS_LOG", str(tmp_path / "access.log"))
+    monkeypatch.setattr(module, "SERVICES", [])
+    for part in ("frontdoor", "tripwire", "hercules-1", "hercules-2"):
+        os.makedirs(tmp_path / "state" / part)
+    return module
+
+
+def access_line(address, when, path="/", agent="bot"):
+    stamp = time.strftime("%d/%b/%Y:%H:%M:%S +0000", time.gmtime(when))
+    return f'{address} - - [{stamp}] "GET {path} HTTP/1.1" 404 153 "-" "{agent}"\n'
+
+
+def write_jsonl(path, rows, compress=False):
+    with (gzip.open if compress else open)(path, "wt", encoding="utf-8") as f:
+        for row in rows:
+            f.write(json.dumps(row) + "\n")
+
+
+def run(report, capsys, *args):
+    report.main(*args)
+    return capsys.readouterr().out
+
+
+def test_the_website_count_covers_only_the_hours_asked_for(report, tmp_path, capsys):
+    now = time.time()
+    with open(tmp_path / "access.log", "w") as f:
+        f.write(access_line("203.0.113.9", now - 30 * 3600, "/old"))      # 30 hours ago: outside 24
+        f.write(access_line("203.0.113.10", now - 2 * 3600, "/new"))
+    out = run(report, capsys)
+    assert "Pretend website (port 80): 1 requests from 1 addresses" in out
+    assert "/new" in out and "/old" not in out
+    assert "Pretend website (port 80): 2 requests" in run(report, capsys, 48.0)
+
+
+def test_entries_set_aside_by_the_nightly_rotation_are_still_counted(report, tmp_path, capsys):
+    now = time.time()
+    with open(tmp_path / "access.log.1", "w") as f:                       # yesterday's copy
+        f.write(access_line("203.0.113.11", now - 20 * 3600))
+    with open(tmp_path / "access.log", "w") as f:
+        f.write(access_line("203.0.113.12", now - 3600))
+    kit = tmp_path / "state" / "tripwire" / "alerts.jsonl"
+    touch = {"severity": "medium", "kind": "decoy_touch", "details": {"Source address": "203.0.113.11", "Decoy port": 2222}}
+    write_jsonl(str(kit) + ".2.gz", [dict(touch, ts=now - 22 * 3600)], compress=True)
+    write_jsonl(str(kit) + ".1", [dict(touch, ts=now - 10 * 3600)])
+    write_jsonl(kit, [dict(touch, ts=now - 60)])
+    out = run(report, capsys)
+    assert "Pretend website (port 80): 2 requests from 2 addresses" in out
+    assert "Tripwire kit: 3 log entries, 1 different addresses" in out
+
+
+def test_old_rotated_copies_are_not_opened(report, tmp_path, capsys):
+    kit = tmp_path / "state" / "tripwire" / "alerts.jsonl"
+    with open(str(kit) + ".9.gz", "w") as f:
+        f.write("this is not gzip and must never be read")
+    old = time.time() - 9 * 86400
+    os.utime(str(kit) + ".9.gz", (old, old))
+    write_jsonl(kit, [])
+    assert "Tripwire kit: 0 log entries" in run(report, capsys)
+
+
+def test_farm_visitors_are_listed_and_addresses_seen_twice_are_named(report, tmp_path, capsys):
+    now = time.time()
+    state = tmp_path / "state"
+    for name, address in (("hercules-1", "198.51.100.7"), ("hercules-2", "198.51.100.7")):
+        write_jsonl(state / name / "stats.jsonl", [{"t": now - 600, "identities_caught": 1, "requests_absorbed": 4}])
+        write_jsonl(state / name / "visitors.jsonl", [
+            {"t": now - 900, "address": address, "agent": "scanner/1.0", "requests": 2, "sites": ["a.example"]},
+            {"t": now - 700, "address": address, "agent": "scanner/1.0", "requests": 4, "sites": ["a.example", "b.example"]}])
+    with open(tmp_path / "access.log", "w") as f:
+        f.write(access_line("198.51.100.7", now - 300))
+        f.write(access_line("192.0.2.44", now - 300))
+    out = run(report, capsys, 24.0, True)
+    assert "visitors in this period: 1" in out
+    assert "4 requests on 2 decoy site(s)  198.51.100.7  scanner/1.0" in out
+    assert "Addresses seen in more than one place: 1" in out
+    assert "198.51.100.7: the pretend website, hercules-1, hercules-2" in out
+    assert "192.0.2.44:" not in out
+    hidden = run(report, capsys)
+    assert "198.51.100.x" in hidden and "198.51.100.7" not in hidden
+
+
+def test_a_farm_that_has_not_been_updated_says_so(report, tmp_path, capsys):
+    write_jsonl(tmp_path / "state" / "hercules-1" / "stats.jsonl", [{"t": time.time(), "identities_caught": 5}])
+    out = run(report, capsys)
+    assert "hercules-1: 5 visitors caught since it last started (+0 in this period)" in out
+    assert "who visited: not recorded yet" in out
+
+
+def test_the_farm_writes_each_visitor_once_and_again_when_they_return(tmp_path):
+    herc = Hercules(1, True, seed=1, port_base=9790)
+    herc.visitors["198.51.100.7|scanner/1.0"] = {"first": 10.0, "last": 12.0, "requests": 2, "sites": {"a.example"}}
+    path, written = str(tmp_path / "visitors.jsonl"), {}
+    assert hercules_run.write_visitors(herc, path, "hercules-1", written) == 1
+    assert hercules_run.write_visitors(herc, path, "hercules-1", written) == 0          # nothing new
+    herc.visitors["198.51.100.7|scanner/1.0"].update(requests=3, last=20.0)
+    assert hercules_run.write_visitors(herc, path, "hercules-1", written) == 1
+    rows = [json.loads(line) for line in open(path)]
+    assert [r["requests"] for r in rows] == [2, 3]
+    assert rows[-1] == {"address": "198.51.100.7", "agent": "scanner/1.0", "first": 10.0, "last": 20.0,
+                        "requests": 3, "sites": ["a.example"], "t": 20.0, "name": "hercules-1"}
