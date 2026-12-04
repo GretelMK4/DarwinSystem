@@ -176,14 +176,20 @@ def test_the_trail_section_counts_bait_keys_and_keys_that_travelled(report, tmp_
         {"t": now - 300, "event": "used", "address": "203.0.113.5", "key": "aaaaaaaaaaaaaaaa", "path": "/v1/usage",
          "carried": False, "handed_to": ["203.0.113.5"], "after": 6900},
         {"t": now - 60, "event": "used", "address": "198.51.100.20", "key": "aaaaaaaaaaaaaaaa", "path": "/v1/usage",
-         "carried": True, "handed_to": ["203.0.113.5"], "after": None},
+         "carried": True, "handed_to": ["203.0.113.5"], "after": None, "handed_first": now - 7200},
+        {"t": now - 50, "event": "used", "address": "198.51.100.21", "key": "aaaaaaaaaaaaaaaa", "path": "/v1/keys",
+         "carried": True, "handed_to": ["203.0.113.5"], "after": None, "handed_first": now - 7200},
+        {"t": now - 40, "event": "used", "address": "198.51.100.21", "key": "aaaaaaaaaaaaaaaa", "path": "/v1/keys",
+         "carried": True, "handed_to": ["203.0.113.5"], "after": None, "handed_first": now - 7200},
         {"t": now - 30, "event": "used", "address": "127.0.0.1", "key": "dddd", "path": "/", "carried": False, "after": 30}])
     out = run(report, capsys, 24.0, True)
     assert "requests to bait paths: 4 from 3 addresses (AI gateway bait: 3 from 2)" in out
     assert "keys handed out: 3 to 2 addresses" in out
-    assert "keys used: 2 uses of 1 keys by 2 addresses" in out
+    assert "keys used: 4 uses of 1 keys by 3 addresses" in out
     assert "came back with a key an hour or more after getting it: 1" in out
-    assert "never handed them: 1" in out
+    assert "never handed them: 3" in out
+    assert "(a scout, and who followed): 1" in out
+    assert "203.0.113.5: its keys came back from 2 other addresses (3 uses), the first 2.0 hours after it took them" in out
     assert "key aaaaaaaa  handed to 203.0.113.5  used from 198.51.100.20  on /v1/usage" in out
     hidden = run(report, capsys)
     assert "handed to 203.0.113.x  used from 198.51.100.x" in hidden

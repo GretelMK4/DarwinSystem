@@ -153,6 +153,17 @@ def trail_section(since, bait, bait_addresses):
         when = time.strftime("%Y-%m-%d %H:%M", time.gmtime(r.get("t", 0)))
         out.append(f"        {when}  key {str(r.get('key', ''))[:8]}  handed to {', '.join(r.get('handed_to') or ['?'])}  "
                    f"used from {r['address']}  on {str(r.get('path', ''))[:40]}")
+    scouts = collections.defaultdict(list)            # who was handed a key -> its uses from other addresses
+    for r in carried:
+        scouts[(r.get("handed_to") or ["?"])[0]].append(r)
+    out.append(f"    visitors whose keys were then used from other addresses (a scout, and who followed): {len(scouts)}")
+    for scout, uses in sorted(scouts.items(), key=lambda kv: -len({u["address"] for u in kv[1]}))[:8]:
+        first = min(uses, key=lambda u: u.get("t", 0))
+        took = first.get("handed_first")
+        gap = f", the first {(first.get('t', 0) - took) / 3600:.1f} hours after it took them" \
+            if isinstance(took, (int, float)) else ""
+        out.append(f"        {scout}: its keys came back from {len({u['address'] for u in uses})} other addresses "
+                   f"({len(uses)} uses){gap}")
     return out
 
 

@@ -653,6 +653,7 @@ def test_a_key_used_from_an_address_never_handed_it_is_reported_as_carried(site,
         assert [r["event"] for r in rows].count("handed") >= 3
         last_carried = [r for r in rows if r["event"] == "used" and r["carried"]]
         assert len(last_carried) == 1 and last_carried[0]["address"] == "127.0.0.2" and last_carried[0]["path"] == "/page/1"
+        assert last_carried[0]["handed_first"] and last_carried[0]["handed_to"] == ["127.0.0.1"]
         assert json.loads((tmp_path / "bait.json").read_text())["ai"] == aibait.PATHS
     finally:
         door.stop()
