@@ -208,7 +208,8 @@ def main(hours=24.0, full=False):
                     bait_addresses["ai"].add(m.group(1))
     except OSError:
         out += ["", f"(cannot read {ACCESS_LOG})"]
-    out += ["", f"Pretend website (port 80): {hits} requests from {len(addresses)} addresses",
+    listening = "ports 80 and 443" if os.path.exists(os.path.join(STATE, "domains")) else "port 80"
+    out += ["", f"Pretend website ({listening}): {hits} requests from {len(addresses)} addresses",
             "  answers: " + ", ".join(f"{k}: {v}" for k, v in sorted(statuses.items())) if statuses else "  answers: none",
             ] + ([f"  (not counted: {own_hits} requests the server made to itself, from the setup checks)"]
                  if own_hits else []) + [

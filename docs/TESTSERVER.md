@@ -66,6 +66,50 @@ The line to watch most closely is **"decoy FILES touched or planted logins used"
 Internet scanners cannot reach those files. If that section is ever not empty,
 someone is inside the server itself: stop it and rebuild it.
 
+## Give it a name and HTTPS (optional)
+
+A server with only a number for an address gets little traffic. One with a name and a
+certificate gets more: every certificate issued is published in public logs, and
+scanners read those logs within minutes.
+
+Before you do it:
+
+- **The names on a certificate are published for good.** Buy a domain for this and
+  nothing else. Do not use one tied to you or to a real site, and turn on the
+  registrar's privacy option.
+- **The names are bait too.** `gateway.` and `mcp.` say what the pretend site is
+  supposed to be hiding.
+- **More visitors means more of everything**, including password guessing on SSH. Use
+  SSH keys or a long random password.
+
+Then:
+
+1. At the domain's registrar, add an A record for each name, pointing at this server's
+   address (and an AAAA record if the server has an IPv6 address).
+2. Wait a few minutes, then run:
+
+```
+cd DarwinSystem
+git pull
+sudo DARWIN_DOMAIN="gateway.example.org mcp.example.org" bash deploy/setup.sh
+```
+
+The script checks that each name points at this server before it asks for anything. It
+then gets a free certificate from Let's Encrypt (running it accepts Let's Encrypt's
+terms of service), serves the same site and bait on port 443, and leaves the
+certificate to renew itself. The names are remembered, so later updates need no
+`DARWIN_DOMAIN`.
+
+- `DARWIN_EMAIL=you@example.org` gives Let's Encrypt an address for expiry warnings.
+- `DARWIN_DOMAIN=off` goes back to port 80 only. The certificate stays on the machine;
+  `sudo certbot delete --cert-name darwin` removes it. Its names stay in the public logs.
+- If your hosting company's firewall is on, open port 443 there.
+- If Let's Encrypt refuses, the script prints its reason and port 80 keeps working. Run
+  the script again once the cause is fixed.
+
+Tested by running the whole setup on a fresh machine with a stand-in for Let's
+Encrypt's tool (6 December 2026). It has not yet been run against Let's Encrypt itself.
+
 ## Update it
 
 ```
