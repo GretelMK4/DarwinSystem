@@ -17,8 +17,14 @@ if [ -f /etc/nginx/sites-available/default ] && [ ! -e /etc/nginx/sites-enabled/
 fi
 systemctl reload nginx 2>/dev/null || nginx -s reload 2>/dev/null || true
 echo "Darwin services stopped and removed. nginx is back to its stock page."
+if [ -d /etc/letsencrypt/live/darwin ]; then
+    echo "The HTTPS certificate is kept. To delete it:  certbot delete --cert-name darwin"
+fi
 if [ "${1:-}" = "--purge" ]; then
-    rm -rf /var/lib/darwin /srv/darwin-share /var/www/darwin-site /opt/darwin /var/log/nginx/darwin-site.access.log*
+    rm -rf /var/lib/darwin /srv/darwin-share /var/www/darwin-site /var/www/darwin-acme /opt/darwin /var/log/nginx/darwin-site.access.log*
+    if [ -d /etc/letsencrypt/live/darwin ] && command -v certbot >/dev/null; then
+        certbot delete --cert-name darwin --non-interactive >/dev/null 2>&1 && echo "HTTPS certificate deleted."
+    fi
     userdel darwin 2>/dev/null || true
     echo "Data, code and the darwin user deleted."
 else

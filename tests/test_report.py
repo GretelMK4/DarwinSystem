@@ -195,6 +195,12 @@ def test_the_trail_section_counts_bait_keys_and_keys_that_travelled(report, tmp_
     assert "handed to 203.0.113.x  used from 198.51.100.x" in hidden
 
 
+def test_the_website_heading_names_port_443_once_a_name_is_set_up(report, tmp_path, capsys):
+    assert "Pretend website (port 80): 0 requests" in run(report, capsys)
+    (tmp_path / "state" / "domains").write_text("gateway.example.org\n")
+    assert "Pretend website (ports 80 and 443): 0 requests" in run(report, capsys)
+
+
 def test_the_trail_section_says_so_when_the_front_door_is_not_yet_updated(report, capsys):
     out = run(report, capsys)
     assert "requests to bait paths: not known yet" in out and "keys handed out: 0 to 0 addresses" in out

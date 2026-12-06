@@ -769,10 +769,10 @@ class FrontDoor:
              "Busiest addresses (different pages; the Spider's limit is %d)" % limit:
                  [f"{a}: {n}" for n, a in busiest] or ["none"],
              "Requests to bait paths": f"{counts['bait requests']} from {len(bait_by)} addresses",
-             "Of those, to the AI gateway bait": counts["AI bait requests"],
+             "Requests to bait paths, to the AI gateway bait": counts["AI bait requests"],
              "Spider flags": counts["spider flags"],
              "Fake keys used": counts["fake keys used"],
-             "Of those, from an address never handed the key": counts["fake keys carried"],
+             "Fake keys used, from an address never handed the key": counts["fake keys carried"],
              "Requests from visitors reported by two witnesses": counts["reported visitors seen"],
              "Errors reaching the real site": counts["upstream errors"]},
             "Nothing, unless a number surprises you. If the busiest ordinary addresses come close to the "

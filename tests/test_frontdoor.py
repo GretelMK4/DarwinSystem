@@ -370,6 +370,11 @@ def test_summary_reports_the_busiest_addresses(site):
         assert s["kind"] == "summary" and s["details"]["Page views"] == 13 and s["details"]["Visitor addresses"] == 2
         assert s["details"]["Requests to bait paths"] == "1 from 1 addresses"
         assert next(v for k, v in s["details"].items() if k.startswith("Busiest"))[0] == "127.0.6.1: 12"
+        # the log keeps these lines in alphabetical order, so a count that belongs to another must sort next to it
+        lines = sorted(s["details"])
+        for parent in ("Requests to bait paths", "Fake keys used"):
+            after = lines[lines.index(parent) + 1]
+            assert after.startswith(parent + ", "), after
         assert door.counts["pages"] == 0                                     # a new period starts
     finally:
         door.stop()
