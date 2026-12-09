@@ -307,6 +307,6 @@ The most useful thing you can do is break it. See [CONTRIBUTING.md](CONTRIBUTING
 
 ## Credits and license
 
-Concept and design: OJ, GretelMK4. Simulations and prototype code built with Claude.
+Concept and design: GretelMK4. Simulations and prototype code built with Claude.
 
 Copyright 2026 GretelMK4. Licensed under the [Apache License 2.0](LICENSE).
